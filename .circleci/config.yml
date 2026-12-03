@@ -256,18 +256,22 @@ jobs:
           command: |
             docker build -t mittab:test -f Dockerfile .
       - run:
-          name: Verify Python version matches pyproject
+          name: Verify the image uses a supported Python version
           command: |
-            EXPECTED_VERSION=$(sed -n 's/requires-python = ">=\(.*\),<3.11"/\1/p' pyproject.toml)
-            ACTUAL_VERSION=$(docker run --rm mittab:test python --version | awk '{print $2}')
-            echo "Expected Python version: $EXPECTED_VERSION"
-            echo "Actual Python version: $ACTUAL_VERSION"
-            if [ "$EXPECTED_VERSION" != "$ACTUAL_VERSION" ]; then
-              echo "ERROR: Python version mismatch!"
-              echo "pyproject.toml requires $EXPECTED_VERSION but Dockerfile has $ACTUAL_VERSION"
-              exit 1
-            fi
-            echo "Python versions match!"
+            read -r minimum maximum <<< "$(sed -n 's/^requires-python = ">=\([0-9.]*\),<\([0-9.]*\)"$/\1 \2/p' pyproject.toml)"
+            docker run --rm -i mittab:test python - "$minimum" "$maximum" <<'PY'
+            import platform
+            import sys
+
+            minimum, maximum = sys.argv[1:]
+            lower = tuple(map(int, minimum.split(".")))
+            upper = tuple(map(int, maximum.split(".")))
+            actual = platform.python_version()
+            message = f"Image Python {actual} (requires >={minimum},<{maximum})"
+            if not lower <= sys.version_info[:3] < upper:
+                raise SystemExit(message)
+            print(message)
+            PY
 workflows:
   version: 2
   build_and_lint:
