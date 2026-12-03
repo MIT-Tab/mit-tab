@@ -1,4 +1,7 @@
-FROM python:3.10.16
+FROM python:3.10-trixie
+
+# OpenSSL 3.5+ offers X25519MLKEM768 by default for TLS 1.3.
+RUN python -c "import ssl; assert ssl.OPENSSL_VERSION_INFO >= (3, 5), ssl.OPENSSL_VERSION"
 
 # sets up nodejs to install npm
 RUN curl -sL https://deb.nodesource.com/setup_20.x | bash
