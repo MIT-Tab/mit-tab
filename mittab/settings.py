@@ -33,6 +33,7 @@ INSTALLED_APPS = ("django.contrib.admin", "django.contrib.auth",
                   "webpack_loader",)
 
 MIDDLEWARE = (
+    "mittab.apps.tab.middleware.NoStoreSensitivePages",
     "mittab.apps.tab.middleware.FailoverDuringBackup",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -188,17 +189,18 @@ CACHES = {
 }
 
 
-# Use memcached in production, but fall back to local memory cache in development or CI
-if os.environ.get("mittab_env") not in [
-    "development", None] and not os.environ.get("CI"):
+# The production launcher sets this when it starts the shared cache.
+MEMCACHED_LOCATION = os.environ.get("MEMCACHED_LOCATION")
+if MEMCACHED_LOCATION:
     CACHES["public"] = {
         "BACKEND": "django.core.cache.backends.memcached.PyMemcacheCache",
-        "LOCATION": "127.0.0.1:11211",
+        "LOCATION": MEMCACHED_LOCATION,
         "TIMEOUT": 60,
     }
 else:
     CACHES["public"] = {
         "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "mittab-public-views",
     }
 
 DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
