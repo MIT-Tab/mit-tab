@@ -23,21 +23,28 @@ def build_cache_key(view_name, kwargs):
     return f"pv:{view_name}:{digest}"
 
 
-def _generation_key(view_name):
+def _generation_key(view_name, division=None):
+    if division is not None:
+        return f"pv:{view_name}:{division}:generation"
     return f"pv:{view_name}:generation"
 
 
-def _get_generation(cache, view_name):
+def _get_generation(cache, view_name, kwargs=None):
+    division = (
+        (kwargs or {}).get("type_of_round", 0)
+        if view_name == "outround_pretty_pair"
+        else None
+    )
     return cache.get_or_set(
-        _generation_key(view_name), lambda: uuid4().hex, timeout=None,
+        _generation_key(view_name, division), lambda: uuid4().hex, timeout=None,
     )
 
 
-def _invalidate_views(*view_names):
+def _invalidate_views(*view_names, division=None):
     # In-flight renders can only write under the generation they started with.
     cache = caches[PUBLIC_CACHE_ALIAS]
     for view_name in view_names:
-        cache.set(_generation_key(view_name), uuid4().hex, timeout=None)
+        cache.set(_generation_key(view_name, division), uuid4().hex, timeout=None)
 
 
 def cache_public_view(timeout=60):
@@ -77,7 +84,7 @@ def cache_public_view(timeout=60):
             cache = caches[PUBLIC_CACHE_ALIAS]
             cache_kwargs = {
                 **kwargs,
-                "_cache_generation": _get_generation(cache, view_func.__name__),
+                "_cache_generation": _get_generation(cache, view_func.__name__, kwargs),
             }
             cache_key = build_cache_key(view_func.__name__, cache_kwargs)
             cached_entry = cache.get(cache_key)
@@ -106,8 +113,14 @@ def invalidate_inround_public_pairings_cache(*_args, **_kwargs):
     _invalidate_views("pretty_pair", "missing_ballots", "public_home")
 
 
-def invalidate_outround_public_pairings_cache(_type_of_round, *_args, **_kwargs):
-    _invalidate_views("outround_pretty_pair", "public_home", "cached_public_tab_cards")
+def invalidate_outround_public_pairings_cache(type_of_round, *_args, **_kwargs):
+    _invalidate_views("outround_pretty_pair", division=type_of_round)
+    _invalidate_views("public_home", "cached_public_tab_cards")
+
+
+def invalidate_public_tab_cards_cache(*_args, **_kwargs):
+    """Advance the cache generation for public tab cards."""
+    _invalidate_views("cached_public_tab_cards")
 
 
 def invalidate_public_judges_cache(*_args, **_kwargs):
@@ -133,5 +146,6 @@ def invalidate_all_public_caches(*_args, **_kwargs):
         "pretty_pair", "missing_ballots", "public_home", "public_view_judges",
         "public_view_teams", "rank_teams_public", "public_speaker_rankings",
         "public_ballots", "public_motions", "cached_public_tab_cards",
-        "outround_pretty_pair",
     )
+    for type_of_round in (0, 1):
+        _invalidate_views("outround_pretty_pair", division=type_of_round)
