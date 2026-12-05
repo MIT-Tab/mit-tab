@@ -378,9 +378,14 @@ pub async fn send(
     }
 
     let conflicting = sqlx::query(
-        "SELECT u.id, u.username, u.email, u.is_staff, EXISTS(
-             SELECT 1 FROM auth_user_groups m JOIN auth_group g ON g.id = m.group_id
-             WHERE m.user_id = u.id AND g.name = 'APDA Board') AS is_board
+        "SELECT u.id, u.username, u.email, u.is_staff, u.is_active, u.is_superuser,
+                u.password, u.last_login,
+                EXISTS(
+                    SELECT 1 FROM auth_user_groups m JOIN auth_group g ON g.id = m.group_id
+                    WHERE m.user_id = u.id AND g.name = 'APDA Board') AS is_board,
+                EXISTS(SELECT 1 FROM auth_user_groups m WHERE m.user_id = u.id) AS has_groups,
+                EXISTS(SELECT 1 FROM auth_user_user_permissions p WHERE p.user_id = u.id) AS has_perms,
+                EXISTS(SELECT 1 FROM django_admin_log l WHERE l.user_id = u.id) AS has_admin_log
          FROM auth_user u WHERE u.email = ? OR u.username = ? ORDER BY u.id FOR UPDATE",
     )
     .bind(email)
@@ -394,10 +399,25 @@ pub async fn send(
     let (id, created_placeholder) = if let Some(row) = conflicting.first() {
         let id: i32 = row.try_get("id").map_err(|_| DATABASE)?;
         let staff: bool = row.try_get("is_staff").map_err(|_| DATABASE)?;
+        let active: bool = row.try_get("is_active").map_err(|_| DATABASE)?;
+        let superuser: bool = row.try_get("is_superuser").map_err(|_| DATABASE)?;
+        let password: String = row.try_get("password").map_err(|_| DATABASE)?;
+        let last_login: Option<NaiveDateTime> = row.try_get("last_login").map_err(|_| DATABASE)?;
         let board: bool = row.try_get("is_board").map_err(|_| DATABASE)?;
+        let has_groups: bool = row.try_get("has_groups").map_err(|_| DATABASE)?;
+        let has_perms: bool = row.try_get("has_perms").map_err(|_| DATABASE)?;
+        let has_admin_log: bool = row.try_get("has_admin_log").map_err(|_| DATABASE)?;
         let previous_name: String = row.try_get("username").map_err(|_| DATABASE)?;
         let previous_email: String = row.try_get("email").map_err(|_| DATABASE)?;
-        if !staff || board {
+        let stranded_placeholder = !active
+            && !staff
+            && !superuser
+            && last_login.is_none()
+            && password.starts_with('!')
+            && !has_groups
+            && !has_perms
+            && !has_admin_log;
+        if (!staff && !stranded_placeholder) || board {
             return Err("The existing account cannot be invited as tab staff.");
         }
         if id == inviter {
@@ -406,7 +426,7 @@ pub async fn send(
         if previous_name != username || !previous_email.eq_ignore_ascii_case(email) {
             return Err("The email or username already belongs to a different account.");
         }
-        (id, false)
+        (id, stranded_placeholder)
     } else {
         let unusable = format!("!{}", passwords::random_secret()?);
         let id = sqlx::query(
@@ -461,124 +481,127 @@ pub async fn send(
     tx.commit().await.map_err(|_| DATABASE)?;
     match mailer.send(&message).await {
         Ok(()) => {
-            let mut apply_tx = app.db.begin().await.map_err(|_| DATABASE)?;
-            lock_round(&mut apply_tx).await.map_err(|_| DATABASE)?;
-            match access::refreshed_user(&mut apply_tx, app, actor, headers).await {
-                Ok(Actor::User {
-                    board: false,
-                    superuser: true,
-                    ..
-                }) => {}
-                Err(access::PortalAccessError::Database) => {
-                    cleanup_placeholder(&mut apply_tx, id, created_placeholder).await;
-                    let _ = apply_tx.commit().await;
-                    return Err(DATABASE);
+            let phase3: Result<i32, &'static str> = async {
+                let mut apply_tx = app.db.begin().await.map_err(|_| DATABASE)?;
+                lock_round(&mut apply_tx).await.map_err(|_| DATABASE)?;
+                match access::refreshed_user(&mut apply_tx, app, actor, headers).await {
+                    Ok(Actor::User {
+                        board: false,
+                        superuser: true,
+                        ..
+                    }) => {}
+                    Err(access::PortalAccessError::Database) => return Err(DATABASE),
+                    _ => return Err("Staff invitations require full tab staff access."),
                 }
-                _ => {
-                    cleanup_placeholder(&mut apply_tx, id, created_placeholder).await;
-                    let _ = apply_tx.commit().await;
-                    return Err("Staff invitations require full tab staff access.");
-                }
-            }
-            let target = sqlx::query(
-                "SELECT u.username, u.email, u.password, u.last_login, u.is_staff, EXISTS(
-                     SELECT 1 FROM auth_user_groups m JOIN auth_group g ON g.id = m.group_id
-                     WHERE m.user_id = u.id AND g.name = 'APDA Board') AS is_board
-                 FROM auth_user u WHERE u.id = ? FOR UPDATE",
-            )
-            .bind(id)
-            .fetch_optional(&mut *apply_tx)
-            .await
-            .map_err(|_| DATABASE)?;
-            let Some(row) = target else {
-                return Err(DATABASE);
-            };
-            let current_username: String = row.try_get("username").map_err(|_| DATABASE)?;
-            let current_email: String = row.try_get("email").map_err(|_| DATABASE)?;
-            let current_password: String = row.try_get("password").map_err(|_| DATABASE)?;
-            let current_last_login: Option<NaiveDateTime> =
-                row.try_get("last_login").map_err(|_| DATABASE)?;
-            let current_staff: bool = row.try_get("is_staff").map_err(|_| DATABASE)?;
-            let current_board: bool = row.try_get("is_board").map_err(|_| DATABASE)?;
-            if current_board
-                || (!created_placeholder && !current_staff)
-                || current_username != username
-                || !current_email.eq_ignore_ascii_case(email)
-            {
-                cleanup_placeholder(&mut apply_tx, id, created_placeholder).await;
-                let _ = apply_tx.commit().await;
-                return Err("The existing account cannot be invited as tab staff.");
-            }
-            sqlx::query(
-                "UPDATE auth_user SET is_active = TRUE, is_staff = TRUE, is_superuser = ? WHERE id = ?",
-            )
-            .bind(group.is_none())
-            .bind(id)
-            .execute(&mut *apply_tx)
-            .await
-            .map_err(|_| DATABASE)?;
-            sqlx::query(
-                "DELETE m FROM auth_user_groups m JOIN auth_group g ON m.group_id = g.id WHERE m.user_id = ?
-                 AND g.name IN ('MIT-TAB: Add scratches', 'MIT-TAB: Create and view scratches', 'MIT-TAB: Check-in helper',
-                                'MIT-TAB: Data entry helper', 'MIT-TAB: Tab assistant')",
-            )
-            .bind(id)
-            .execute(&mut *apply_tx)
-            .await
-            .map_err(|_| DATABASE)?;
-            if let Some(group) = group {
-                sqlx::query(
-                    "INSERT INTO auth_group (name) VALUES (?) ON DUPLICATE KEY UPDATE name = name",
-                )
-                .bind(group)
-                .execute(&mut *apply_tx)
-                .await
-                .map_err(|_| DATABASE)?;
-                sqlx::query(
-                    "INSERT INTO auth_user_groups (user_id, group_id) SELECT ?, id FROM auth_group WHERE name = ?",
+                let target = sqlx::query(
+                    "SELECT u.username, u.email, u.password, u.last_login, u.is_staff, EXISTS(
+                         SELECT 1 FROM auth_user_groups m JOIN auth_group g ON g.id = m.group_id
+                         WHERE m.user_id = u.id AND g.name = 'APDA Board') AS is_board
+                     FROM auth_user u WHERE u.id = ? FOR UPDATE",
                 )
                 .bind(id)
-                .bind(group)
+                .fetch_optional(&mut *apply_tx)
+                .await
+                .map_err(|_| DATABASE)?;
+                let Some(row) = target else {
+                    return Err(DATABASE);
+                };
+                let current_username: String = row.try_get("username").map_err(|_| DATABASE)?;
+                let current_email: String = row.try_get("email").map_err(|_| DATABASE)?;
+                let current_password: String = row.try_get("password").map_err(|_| DATABASE)?;
+                let current_last_login: Option<NaiveDateTime> =
+                    row.try_get("last_login").map_err(|_| DATABASE)?;
+                let current_staff: bool = row.try_get("is_staff").map_err(|_| DATABASE)?;
+                let current_board: bool = row.try_get("is_board").map_err(|_| DATABASE)?;
+                if current_board
+                    || (!created_placeholder && !current_staff)
+                    || current_username != username
+                    || !current_email.eq_ignore_ascii_case(email)
+                {
+                    return Err("The existing account cannot be invited as tab staff.");
+                }
+                sqlx::query(
+                    "UPDATE auth_user SET is_active = TRUE, is_staff = TRUE, is_superuser = ? WHERE id = ?",
+                )
+                .bind(group.is_none())
+                .bind(id)
                 .execute(&mut *apply_tx)
                 .await
                 .map_err(|_| DATABASE)?;
-            }
-            let hash = invite_token_hash(
-                &token,
-                &current_username,
-                &current_email,
-                &current_password,
-                current_last_login,
-            );
-            sqlx::query(
-                "INSERT INTO mittab_staff_invite_token (user_id, token_hash, expires_at)
-                 VALUES (?, ?, UTC_TIMESTAMP(6) + INTERVAL 3 DAY)
-                 ON DUPLICATE KEY UPDATE token_hash = ?, expires_at = UTC_TIMESTAMP(6) + INTERVAL 3 DAY",
-            )
-            .bind(id)
-            .bind(hash.as_ref())
-            .bind(hash.as_ref())
-            .execute(&mut *apply_tx)
-            .await
-            .map_err(|_| DATABASE)?;
-            invite_log(&mut apply_tx, username, email, &message, None)
+                sqlx::query(
+                    "DELETE m FROM auth_user_groups m JOIN auth_group g ON m.group_id = g.id WHERE m.user_id = ?
+                     AND g.name IN ('MIT-TAB: Add scratches', 'MIT-TAB: Create and view scratches', 'MIT-TAB: Check-in helper',
+                                    'MIT-TAB: Data entry helper', 'MIT-TAB: Tab assistant')",
+                )
+                .bind(id)
+                .execute(&mut *apply_tx)
                 .await
                 .map_err(|_| DATABASE)?;
-            let count = if setup {
-                let current = Settings::load(&mut apply_tx, &[INVITE_COUNT])
-                    .await
-                    .map_err(|_| DATABASE)?
-                    .integer(INVITE_COUNT, 0)
-                    .saturating_add(1);
-                settings::put(&mut apply_tx, INVITE_COUNT, SettingValue::Number(current))
+                if let Some(group) = group {
+                    sqlx::query(
+                        "INSERT INTO auth_group (name) VALUES (?) ON DUPLICATE KEY UPDATE name = name",
+                    )
+                    .bind(group)
+                    .execute(&mut *apply_tx)
                     .await
                     .map_err(|_| DATABASE)?;
-                current
-            } else {
-                settings.integer(INVITE_COUNT, 0)
-            };
-            apply_tx.commit().await.map_err(|_| DATABASE)?;
-            Ok(count)
+                    sqlx::query(
+                        "INSERT INTO auth_user_groups (user_id, group_id) SELECT ?, id FROM auth_group WHERE name = ?",
+                    )
+                    .bind(id)
+                    .bind(group)
+                    .execute(&mut *apply_tx)
+                    .await
+                    .map_err(|_| DATABASE)?;
+                }
+                let hash = invite_token_hash(
+                    &token,
+                    &current_username,
+                    &current_email,
+                    &current_password,
+                    current_last_login,
+                );
+                sqlx::query(
+                    "INSERT INTO mittab_staff_invite_token (user_id, token_hash, expires_at)
+                     VALUES (?, ?, UTC_TIMESTAMP(6) + INTERVAL 3 DAY)
+                     ON DUPLICATE KEY UPDATE token_hash = ?, expires_at = UTC_TIMESTAMP(6) + INTERVAL 3 DAY",
+                )
+                .bind(id)
+                .bind(hash.as_ref())
+                .bind(hash.as_ref())
+                .execute(&mut *apply_tx)
+                .await
+                .map_err(|_| DATABASE)?;
+                invite_log(&mut apply_tx, username, email, &message, None)
+                    .await
+                    .map_err(|_| DATABASE)?;
+                let count = if setup {
+                    let current = Settings::load(&mut apply_tx, &[INVITE_COUNT])
+                        .await
+                        .map_err(|_| DATABASE)?
+                        .integer(INVITE_COUNT, 0)
+                        .saturating_add(1);
+                    settings::put(&mut apply_tx, INVITE_COUNT, SettingValue::Number(current))
+                        .await
+                        .map_err(|_| DATABASE)?;
+                    current
+                } else {
+                    settings.integer(INVITE_COUNT, 0)
+                };
+                apply_tx.commit().await.map_err(|_| DATABASE)?;
+                Ok(count)
+            }
+            .await;
+            match phase3 {
+                Ok(count) => Ok(count),
+                Err(error) => {
+                    if let Ok(mut db) = app.db.acquire().await {
+                        cleanup_placeholder(&mut db, id, created_placeholder).await;
+                        let _ = invite_log(&mut db, username, email, &message, Some(error)).await;
+                    }
+                    Err(error)
+                }
+            }
         }
         Err(error) => {
             if let Ok(mut db) = app.db.acquire().await {
@@ -593,7 +616,9 @@ pub async fn send(
 async fn cleanup_placeholder(db: &mut MySqlConnection, id: i32, created_placeholder: bool) {
     if created_placeholder {
         let _ = sqlx::query(
-            "DELETE FROM auth_user WHERE id = ? AND is_active = FALSE AND is_staff = FALSE AND is_superuser = FALSE",
+            "DELETE FROM auth_user
+             WHERE id = ? AND is_active = FALSE AND is_staff = FALSE AND is_superuser = FALSE
+               AND last_login IS NULL AND password LIKE '!%'",
         )
         .bind(id)
         .execute(db)

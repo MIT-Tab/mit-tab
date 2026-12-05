@@ -12793,5 +12793,126 @@ def test_failed_staff_invites_preserve_accounts_and_permissions(html_assets):
         server.server_close()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_staff_invite_phase3_failure_and_stranded_placeholder_recovery(html_assets):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from mittab.apps.tab.models import StaffInviteEmailLog
+
+    tab_revoked = legacy_tab_session("phase3-revoked-tab")
+    revoked_user = get_user_model().objects.get(username="phase3-revoked-tab")
+    tab_good = legacy_tab_session("phase3-good-tab")
+    board_group = Group.objects.create(name="APDA Board")
+    TabSettings.set("cur_round", 1)
+    TabSettings.set("start_tournament_wizard_completed", 1)
+
+    # 1. Pre-existing stranded inactive placeholder (simulating a crash before cleanup)
+    stranded = get_user_model().objects.create(
+        username="stranded-invitee", email="stranded@example.test",
+        is_active=False, is_staff=False, is_superuser=False, last_login=None,
+    )
+    stranded.set_unusable_password()
+    stranded.save()
+
+    # 2. Real non-staff account (must NEVER be reclaimed)
+    real_nonstaff = get_user_model().objects.create_user(
+        username="real-entry-user", email="entry@example.test",
+        password="real_entry_password_123", is_active=False, is_staff=False, is_superuser=False,
+    )
+
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
+
+    deliveries = []
+    revoke_on_next = {"armed": True}
+
+    class RevokingSes(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            deliveries.append(json.loads(raw.decode()))
+            if revoke_on_next["armed"]:
+                revoke_on_next["armed"] = False
+                # Revoke inviter while SES is in-flight so Phase 3 fails after placeholder commit
+                revoked_user.groups.add(board_group)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"MessageId":"fixture-msg-id"}')
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RevokingSes)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        with rust_server(overrides={
+                **html_assets,
+                "AWS_SES_ACCESS_KEY_ID": "fixture-access",
+                "AWS_SES_SECRET_ACCESS_KEY": "fixture-secret",
+                "MITTAB_SES_ENDPOINT": endpoint,
+                "EMAIL_FROM_ADDRESS": "tab@example.test",
+                "MITTAB_PUBLIC_URL": "https://tournament.example.test",
+        }) as port:
+            csrf = "e" * 32
+            revoked_headers = {"Cookie": f"sessionid={tab_revoked}; csrftoken={csrf}"}
+            good_headers = {"Cookie": f"sessionid={tab_good}; csrftoken={csrf}"}
+
+            # A. Phase 3 failure cleans up placeholder, logs failure, and allows retry to succeed
+            failed = request(port, "/staff/invite/", method="POST", extra_headers=revoked_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "email": "phase3-retry@example.test",
+                "username": "phase3-retry",
+                "permission_preset": "full_tab_staff",
+            })
+            assert failed[0] == 422
+            assert not get_user_model().objects.filter(username="phase3-retry").exists()
+            assert StaffInviteEmailLog.objects.filter(username="phase3-retry", successful=False).exists()
+
+            retried = request(port, "/staff/invite/", method="POST", extra_headers=good_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "email": "phase3-retry@example.test",
+                "username": "phase3-retry",
+                "permission_preset": "full_tab_staff",
+            })
+            assert retried[0] == 302
+            activated = get_user_model().objects.get(username="phase3-retry")
+            assert activated.is_active and activated.is_staff and activated.is_superuser
+
+            # B. Stranded inactive placeholder from a crash is reclaimed and activated cleanly
+            recovered = request(port, "/staff/invite/", method="POST", extra_headers=good_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "email": "stranded@example.test",
+                "username": "stranded-invitee",
+                "permission_preset": "checkin_helper",
+            })
+            assert recovered[0] == 302
+            stranded.refresh_from_db()
+            assert stranded.is_active and stranded.is_staff and not stranded.is_superuser
+            text = deliveries[-1]["Content"]["Simple"]["Body"]["Text"]["Data"]
+            invite_path = re.search(
+                r"https://tournament\.example\.test(/public/staff-invite/[^\s]+)", text
+            ).group(1)
+            assert request(port, invite_path)[0] == 200
+            assert b"New password confirmation:" in request(port, invite_path)[2]
+
+            # C. Real non-staff account (with usable password) is still rejected
+            rejected = request(port, "/staff/invite/", method="POST", extra_headers=good_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "email": real_nonstaff.email,
+                "username": real_nonstaff.username,
+                "permission_preset": "checkin_helper",
+            })
+            assert rejected[0] == 422
+            real_nonstaff.refresh_from_db()
+            assert not real_nonstaff.is_active and not real_nonstaff.is_staff
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+
 
 
