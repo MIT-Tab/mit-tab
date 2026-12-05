@@ -6,8 +6,10 @@ COPY webpack.config.js ./
 COPY assets ./assets
 RUN npm exec -- webpack --config webpack.config.js --mode production
 
-FROM python:3.10.16 AS collected-static
+FROM python:3.10-trixie AS collected-static
 WORKDIR /build
+# OpenSSL 3.5+ offers X25519MLKEM768 by default for TLS 1.3.
+RUN python -c "import ssl; assert ssl.OPENSSL_VERSION_INFO >= (3, 5), ssl.OPENSSL_VERSION"
 COPY pyproject.toml uv.lock ./
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && /root/.local/bin/uv export --frozen --no-dev --no-group docs --no-hashes \
@@ -18,7 +20,7 @@ COPY --from=assets /build/assets ./assets
 COPY bin/collect-static.py ./bin/
 RUN python bin/collect-static.py assets staticfiles
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 WORKDIR /var/www/tab
 COPY --from=collected-static /build/staticfiles ./assets
 RUN cp -al assets staticfiles

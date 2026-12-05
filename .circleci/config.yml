@@ -302,6 +302,9 @@ jobs:
             set -euo pipefail
             docker run --rm mittab:test mittab-server --version
             docker run --rm mittab:test sh -c '! command -v python && ! command -v node'
+            docker run --rm mittab:test sh -ec '
+              openssl version | awk "{ split(\$2, v, \".\"); if (v[1] + 0 < 3 || (v[1] + 0 == 3 && v[2] + 0 < 5)) exit 1 }"
+            '
             trap 'docker rm -f mittab-web mittab-mysql >/dev/null 2>&1 || true' EXIT
             docker run -d --name mittab-mysql -e MYSQL_ROOT_PASSWORD=fixture-mysql \
               -e MYSQL_DATABASE=mittab -p 127.0.0.1:18000:8000 mysql:8.4

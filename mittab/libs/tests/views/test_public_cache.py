@@ -2,18 +2,21 @@
 import random
 
 import pytest
+from django.conf import settings as django_settings
+from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import caches
 from django.http import HttpResponse
 from django.test import Client, RequestFactory, TestCase
 from django.urls import reverse
 
-from mittab.apps.tab.models import (Room, TabSettings, Team, Round, Outround)
+from mittab.apps.tab.models import Judge, Room, TabSettings, Team, Round, Outround
 from mittab.apps.tab.public_rankings import set_ranking_settings
 from mittab.libs.cacheing import cache_logic
 from mittab.libs.cacheing.public_cache import (
     cache_public_view,
     invalidate_all_public_caches,
+    invalidate_inround_public_pairings_cache,
     invalidate_outround_public_pairings_cache,
     invalidate_public_rankings_cache,
 )
@@ -225,6 +228,8 @@ class TestPublicCache(TestCase):
                 f"CDN should have 10s TTL for {url}, got: {cache_control}")
             self.assertIn("public", cache_control,
                 f"Response should be publicly cacheable for {url}")
+            self.assertNotIn(django_settings.SESSION_COOKIE_NAME, response1.cookies)
+            self.assertIn("Cookie", response1["Vary"])
 
             # Second request should hit cache (same content)
             response2 = self.client.get(url)
@@ -264,7 +269,7 @@ class TestPublicCache(TestCase):
 
         # Toggle pairing release (simulate unpublishing)
         TabSettings.set("pairing_released", 0)
-        self.cache.clear()  # Simulate what the invalidation function does
+        invalidate_inround_public_pairings_cache()
 
         response_unreleased = self.client.get(reverse("pretty_pair"))
         self.assertEqual(response_unreleased.status_code, 200)
@@ -276,7 +281,7 @@ class TestPublicCache(TestCase):
 
         # Toggle back and verify content matches
         TabSettings.set("pairing_released", 1)
-        self.cache.clear()
+        invalidate_inround_public_pairings_cache()
         response_rereleased = self.client.get(reverse("pretty_pair"))
         content_rereleased = response_rereleased.content.decode()
         self.assertEqual(content_released, content_rereleased,
@@ -322,6 +327,76 @@ class TestPublicCache(TestCase):
         invalidate_all_public_caches()
 
         self.assertEqual(self.client.get(history_url).status_code, 404)
+
+    def test_public_pairings_with_session_or_query_are_private(self):
+        url = reverse("pretty_pair")
+        anon = Client()
+        self.assertIn("s-maxage=10", anon.get(url)["Cache-Control"])
+
+        visitor_with_session = Client()
+        visitor_with_session.cookies[django_settings.SESSION_COOKIE_NAME] = "expired-session"
+        staff = Client()
+        staff_user = get_user_model().objects.create_user(username="pairings-staff")
+        staff.force_login(staff_user)
+        for response in (
+            visitor_with_session.get(url),
+            staff.get(url),
+            anon.get(url, {"preview": "1"}),
+        ):
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("no-store", response["Cache-Control"])
+            self.assertNotIn("s-maxage", response["Cache-Control"])
+
+        self.assertIn("s-maxage=10", Client().get(url)["Cache-Control"])
+
+    def test_login_and_code_routes_never_cache_pages_or_redirects(self):
+        team = Team.objects.first()
+        team.set_unique_team_code()
+        Team.objects.filter(pk=team.pk).update(team_code=team.team_code)
+        judge = Judge.objects.first()
+        judge.set_unique_ballot_code()
+        judge.save()
+        for url in (
+            reverse("tab_login"),
+            reverse("team_portal_search"),
+            reverse("team_portal", args=[team.team_code]),
+            reverse("e_ballot_search"),
+            reverse("judge_portal", args=[judge.ballot_code]),
+            reverse("enter_e_ballot", args=[judge.ballot_code]),
+            reverse("previous_ballots", args=[judge.ballot_code]),
+            reverse("view_submitted_ballot", args=[judge.ballot_code]),
+            reverse("team_portal", args=["invalid-code"]),
+            reverse("judge_portal", args=["invalid-code"]),
+        ):
+            with self.subTest(url=url):
+                response = Client().get(url)
+                self.assertIn("no-store", response["Cache-Control"])
+                self.assertNotIn("s-maxage", response["Cache-Control"])
+
+        for name, data in (
+            ("team_portal_search", {"team_code": team.team_code}),
+            ("e_ballot_search", {"ballot_code": judge.ballot_code}),
+        ):
+            response = Client().post(reverse(name), data)
+            self.assertEqual(response.status_code, 302)
+            self.assertIn("no-store", response["Cache-Control"])
+
+    def test_inflight_render_cannot_restore_a_withdrawn_pairing(self):
+        released = True
+
+        @cache_public_view()
+        def pretty_pair(_request):
+            nonlocal released
+            if released:
+                # Simulate another worker withdrawing the pairing during render.
+                released = False
+                invalidate_inround_public_pairings_cache()
+                return HttpResponse("previous pairing")
+            return HttpResponse("pairing in progress")
+
+        request = Client().get(reverse("public_home")).wsgi_request
+        self.assertEqual(pretty_pair(request).content, b"previous pairing")
+        self.assertEqual(pretty_pair(request).content, b"pairing in progress")
 
     def test_permission_and_visibility_changes(self):
         """Test that changing permissions and 
@@ -419,32 +494,28 @@ class TestPublicCache(TestCase):
             self.assertEqual(response.status_code, 302)
 
     def test_authenticated_cache_separation(self):
-        """Test that authenticated and unauthenticated
-            users get separate cache entries."""
+        """Authenticated requests leave the anonymous cache untouched."""
 
         url = reverse("public_teams")
         TabSettings.set("teams_public", 1)
 
         # Request as unauthenticated
         self.cache.clear()
-        self.client.logout()
         unauth_resp = self.client.get(url)
         self.assertEqual(unauth_resp.status_code, 200)
         after_unauth = self._get_cache_key_count()
 
-        # Request as authenticated (should create separate cache entry)
-        self.client.login(username='tab', password='password')
-        auth_resp = self.client.get(url)
+        staff = Client()
+        self.assertTrue(staff.login(username='tab', password='password'))
+        auth_resp = staff.get(url)
         self.assertIn(auth_resp.status_code, [200, 302])
+        self.assertIn("no-store", auth_resp["Cache-Control"])
         after_auth = self._get_cache_key_count()
 
-        # Should have created a second cache entry for authenticated user
         if after_unauth >= 0 and after_auth >= 0:
-            self.assertGreater(after_auth, after_unauth,
-                "Authenticated request should create separate cache entry")
+            self.assertEqual(after_auth, after_unauth)
 
         # Logout and verify unauthenticated behavior is consistent
-        self.client.logout()
         second_unauth = self.client.get(url)
         self.assertEqual(second_unauth.status_code, 200,
             "Unauthenticated users should get consistent responses")

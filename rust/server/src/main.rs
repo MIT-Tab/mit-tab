@@ -190,7 +190,7 @@ async fn run() -> Result<(), &'static str> {
         public_cache: Arc::default(),
         cache_public_pages: std::env::var("MITTAB_DISABLE_ORIGIN_CACHE").as_deref() != Ok("1"),
         cache_shared_public_pages: std::env::var("MITTAB_SHARED_PUBLIC_CACHE").as_deref()
-            == Ok("1"),
+            != Ok("0"),
         backups: Arc::new(config.backups),
         admin_notice_key: Arc::new(admin_html::notice_key(config.django_secret.as_deref())?),
         django_secret: config.django_secret.map(Arc::from),

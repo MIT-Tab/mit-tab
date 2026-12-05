@@ -114,8 +114,18 @@ pub async fn public_tournament(
             private(response)
         };
     }
+    let private_request = !matches!(request.method(), &Method::GET | &Method::HEAD)
+        || request.uri().query().is_some_and(|query| !query.is_empty())
+        || !matches!(actor, Actor::Anonymous)
+        || cookie(request.headers(), "sessionid").is_some()
+        || cookie(request.headers(), "messages").is_some();
     request.extensions_mut().insert(actor);
-    next.run(request).await
+    let response = next.run(request).await;
+    if private_request {
+        private(response)
+    } else {
+        response
+    }
 }
 
 pub async fn staff_settings(State(app): State<App>, mut request: Request, next: Next) -> Response {

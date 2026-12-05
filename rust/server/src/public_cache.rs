@@ -661,12 +661,15 @@ async fn render_response(
         .headers
         .append(header::VARY, HeaderValue::from_static("Cookie"));
     // Shared caching requires the proxy to bypass requests with session cookies.
-    // Signed-in audiences always keep the private response headers.
-    if app.cache_shared_public_pages && key.audience == Audience::Anonymous && page.is_public_html()
+    // Signed-in audiences and redirects always keep private response headers.
+    if app.cache_shared_public_pages
+        && parts.status == StatusCode::OK
+        && key.audience == Audience::Anonymous
+        && page.is_public_html()
     {
         parts.headers.insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=10, s-maxage=10, stale-while-revalidate=10"),
+            HeaderValue::from_static("public, max-age=10, s-maxage=10, must-revalidate"),
         );
     }
     let fresh_until = Instant::now() + page.ttl();

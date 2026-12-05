@@ -3280,9 +3280,11 @@ def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_a
     ballots = "/public/ballots/"
     paths = (standings, speakers_page, ballots)
 
-    with rust_server(overrides={"MITTAB_SHARED_PUBLIC_CACHE": "1"}) as port:
+    with rust_server() as port:
         for path in paths:
-            assert request(port, path)[1]["Location"] == "/public/access-error/"
+            status, headers, _ = request(port, path)
+            assert status == 302 and headers["Location"] == "/public/access-error/"
+            assert headers["Cache-Control"] == "private, no-store"
         status, headers, page = request(port, control, cookie=tab)
         assert status == 200 and b"Publish Round 1 ballots" in page
         csrf = load_cookies(headers)["csrftoken"].value
@@ -3300,8 +3302,10 @@ def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_a
         status, headers, teams_page = request(port, standings)
         assert status == 200
         assert headers["Vary"] == "Cookie"
-        assert headers["Cache-Control"] == "public, max-age=10, s-maxage=10, stale-while-revalidate=10"
+        assert headers["Cache-Control"] == "public, max-age=10, s-maxage=10, must-revalidate"
         assert request(port, standings)[2] == teams_page
+        assert request(port, f"{standings}?preview=1")[1]["Cache-Control"] == "private, no-store"
+        assert request(port, standings, cookie="expired-session")[1]["Cache-Control"] == "private, no-store"
         assert b"Top Example" in teams_page and b"Private Example" not in teams_page
         assert b"A Ranking Speaker, Ranking Speaker 0" in teams_page
         assert b"31.75" not in teams_page and b"Speaks</th>" not in teams_page

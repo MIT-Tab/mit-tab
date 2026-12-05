@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 from django.contrib.auth.views import LoginView
 from django.http import HttpResponse, JsonResponse
 from django.urls import Resolver404, resolve, reverse
+from django.utils.cache import add_never_cache_headers
 from django.utils.http import url_has_allowed_host_and_scheme
 
 from mittab.apps.tab.auth_roles import (
@@ -46,6 +47,33 @@ API_ERROR_MESSAGES = {
     "team": "Team results not published",
     "shared": "Standings data not published",
 }
+
+
+class NoStoreSensitivePages:
+    """Keep authentication, registration, and code-bearing responses private."""
+
+    paths = (
+        "/accounts",
+        "/admin",
+        "/download_judge_codes",
+        "/public/e-ballots",
+        "/public/login",
+        "/public/staff-invite",
+        "/registration",
+        "/team_portal",
+    )
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        if any(request.path_info == path or request.path_info.startswith(f"{path}/")
+               for path in self.paths):
+            add_never_cache_headers(response)
+        return response
+
+
 class Login:
     """This middleware requires a login for every view"""
 
@@ -105,8 +133,9 @@ class Login:
             )
 
         should_store_return_to = (
-            request.method == "GET"
-            and request.path != reverse("public_tab_cards")
+            request.user.is_authenticated
+            and request.method == "GET"
+            and path != reverse("public_tab_cards")
             and not request.path.startswith("/api/")
             and request.headers.get("X-Requested-With") != "XMLHttpRequest"
         )

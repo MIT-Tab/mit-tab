@@ -119,7 +119,8 @@ class TestTabCards(TestCase):
 
     def test_staff_routes_are_uncached_and_public_route_redirects_to_staff(self):
         self.release()
-        self.client.get(self.public_url)
+        first_public_response = self.client.get(self.public_url)
+        self.assertTemplateUsed(first_public_response, "public/tab_cards.html")
         self.login_staff()
         response = self.client.get(self.public_url)
         self.assertRedirects(response, reverse("all_tab_cards"))
@@ -148,7 +149,7 @@ class TestTabCards(TestCase):
         public_response = Client().get(self.public_url)
         self.assertNotContains(public_response, "Staff view")
         self.assertNotContains(public_response, "Logout")
-        self.assertTemplateUsed(public_response, "public/tab_cards.html")
+        self.assertEqual(public_response.content, first_public_response.content)
         self.assertContains(public_response, "<nav")
 
     def test_private_routes_require_login_before_publication(self):
