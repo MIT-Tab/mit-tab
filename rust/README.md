@@ -55,8 +55,9 @@ Restart the server after changing Rust code or compiled templates.
 | `MITTAB_DJANGO_SECRET_KEY` | unset | Optional key for reading legacy Django-signed cookies and invite links during cutover (see Cutover and rollback) |
 | `MITTAB_DISABLE_ORIGIN_CACHE` | `0` | Set to `1` to bypass the in-process public page cache |
 | `MITTAB_SHARED_PUBLIC_CACHE` | `1` | Emits `Cache-Control: public, max-age=10, s-maxage=10, must-revalidate` and `Vary: Cookie` on anonymous public HTML GET/HEAD 200 responses; set to `0` to send `private, no-store` |
+| `MITTAB_PUBLIC_CACHE_REVALIDATE_MS` | `1000` | Bounded in-process freshness window (in ms, `0..=60000`) before a warm public cache entry revalidates its DB revision (same-process writes evict immediately; concurrent revalidations and misses are single-flight coalesced) |
 | `BACKUP_STORAGE`, `BACKUP_PREFIX`, `BACKUP_BUCKET`, `BACKUP_S3_ENDPOINT`, `AWS_*` | local `mittab/backups` | Local or S3-compatible backup storage |
-| `AWS_SES_*`, `MITTAB_PUBLIC_URL`, `AWS_MAILMANAGER_ADDRESS_LIST` | unset | Outbound SES email configuration |
+| `AWS_SES_*`, `MITTAB_PUBLIC_URL`, `MITTAB_ALLOWED_HOSTS` / `ALLOWED_HOSTS`, `AWS_MAILMANAGER_ADDRESS_LIST` | unset | Outbound SES email configuration (`MITTAB_PUBLIC_URL` sets the canonical link origin; when unset, `MITTAB_ALLOWED_HOSTS` / `ALLOWED_HOSTS` restricts accepted `Host` headers) |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (falls back to `MITTAB_SOURCE_REVISION`), `SENTRY_TRACES_SAMPLE_RATE` | unset (`SENTRY_TRACES_SAMPLE_RATE` defaults to `1.0`) | Error, panic, and transaction telemetry (route patterns only; no PII) |
 | `TAB_PASSWORD`, `ENTRY_PASSWORD`, `BOARD_PASSWORD` | unset | Initial passwords used by `mittab-server init` |
 
@@ -70,14 +71,27 @@ Restart the server after changing Rust code or compiled templates.
 - `Dockerfile.static` exports the identical static bundle for DigitalOcean App
   Platform's static site component declared in `.do/deploy.template.yaml`.
 
+## Workspace architecture
+
+- `rust/tabulation/` (`mittab-tabulation`): pure, dependency-free tabulation algorithms (blossom matching, prelim pairing, judge/room/outround assignment, standings, scoring, brackets, and CPython-compatible deterministic PRNG).
+- `rust/server/` (`mittab-server`): Axum + SQLx HTTP server and CLI, organized by domain:
+  - `src/main.rs`, `src/config.rs`, `src/domain.rs`: CLI entry point, env/pool config, and shared domain types (`Victor`, `Division`, `setting_key`).
+  - `src/http/`: `App` state, Axum router (`router.rs`), single-flight/coalesced public cache (`cache.rs`), response helpers & structured error logging (`support.rs`).
+  - `src/auth/`: access policy & single-source-of-truth board route allowlist (`access.rs`), login/CSRF/bounded PBKDF2 (`login.rs`, `passwords.rs`), native & Django sessions.
+  - `src/db/`: canonical row-lock ordering (`locks.rs`), schema setup (`schema.rs`), settings, tournament snapshot loader, entity helpers, audit trails.
+  - `src/public/`, `src/staff/`, `src/board/`, `src/registration/`, `src/portals/`, `src/admin/`: feature handlers grouped by user role and workflow.
+  - `src/backups/`, `src/email/`, `src/render/`, `src/cli/`, `src/integrations/`: backup dump/restore, SES email delivery, template rendering, CLI tools, AWS SigV4 HTTP, bounded Sentry telemetry, and streaming-preflighted spreadsheet I/O.
+
 ## Post-quantum transport
 
 At startup `mittab-server` installs the `rustls` AWS-LC provider with
 `prefer-post-quantum`, preferring hybrid `X25519MLKEM768` (with classical
 `X25519` fallback) for outbound TLS connections across SQLx (MySQL), `reqwest`
-(AWS S3/SES and external HTTP calls), and Sentry (`ureq` with `rustls`). The
-runtime container image also pins OpenSSL 3.5+ (`debian:trixie-slim`) for
-`mariadb-client` / `openssl` tooling.
+(AWS S3/SES and external HTTP calls), and Sentry (`reqwest` transport with
+explicit 5s connect / 10s total timeouts). All application cryptography (PBKDF2,
+HMAC, SHA-256, CSPRNG) is unified on `aws-lc-rs`. The runtime container image
+also pins OpenSSL 3.5+ (`debian:trixie-slim`) for `mariadb-client` / `openssl`
+tooling.
 
 ## Cutover and rollback
 
