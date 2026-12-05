@@ -425,6 +425,11 @@ async fn render_speaker_rankings(
 pub async fn forum(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
     let result = async {
         let mut db = app.db.begin().await?;
+        if matches!(actor, Actor::User { board: true, .. })
+            && !crate::access::board_access_open_on(&mut db).await?
+        {
+            return Ok(crate::access::board_closed());
+        }
         let shell = legacy_html::shell(&mut db, actor, "/forum_post").await?;
         let settings = Settings::load(&mut db, SETTINGS).await?;
         let teams = teams(&mut db, &settings).await?;

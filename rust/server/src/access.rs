@@ -362,7 +362,7 @@ pub fn found(target: impl AsRef<str>) -> Response {
     }
 }
 
-fn board_closed() -> Response {
+pub fn board_closed() -> Response {
     private((
         StatusCode::FORBIDDEN,
         "Board access opens near the end of inrounds.",
@@ -558,12 +558,14 @@ pub async fn board_access_open(app: &App) -> Result<bool, sqlx::Error> {
 pub async fn board_access_open_on(db: &mut MySqlConnection) -> Result<bool, sqlx::Error> {
     let total_rounds = sqlx::query_as::<_, (Option<i32>, Option<String>)>(
         "SELECT value, value_string FROM tab_tabsettings WHERE `key` = 'tot_rounds' ORDER BY id LIMIT 1",
-    ).fetch_optional(&mut *db).await?
-        .and_then(|(value, text)| match text {
-            Some(text) => text.trim().parse().ok(),
-            None => value,
-        })
-        .filter(|&rounds| rounds > 0);
+    )
+    .fetch_optional(&mut *db)
+    .await?
+    .and_then(|(value, text)| match text {
+        Some(text) => text.trim().parse().ok(),
+        None => value,
+    })
+    .filter(|&rounds| rounds > 0);
     const MILESTONE: &str = "
         SELECT EXISTS(SELECT 1 FROM tab_outround)
            OR (COUNT(*) > 0 AND COUNT(CASE WHEN victor <> 0 THEN 1 END) * 5 >= COUNT(*) * 4)

@@ -569,15 +569,18 @@ async fn change_user(
     password: Option<&str>,
     canonical_add: bool,
 ) -> Result<i32, Error> {
-    if let Some(id) = id {
-        let exists =
-            sqlx::query_scalar::<_, i32>("SELECT id FROM auth_user WHERE id = ? FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *db)
-                .await?;
-        if exists.is_none() {
+    let previous_user = if let Some(id) = id {
+        let existing = sqlx::query_as::<_, (String, String, bool, bool, bool, Option<String>)>(
+            "SELECT username, email, is_active, is_staff, is_superuser,
+                    DATE_FORMAT(last_login, '%Y-%m-%d %H:%i:%s.%f')
+             FROM auth_user WHERE id = ? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some(existing) = existing else {
             return Err(Error::Missing);
-        }
+        };
         if change == Password {
             sqlx::query("UPDATE auth_user SET password = ? WHERE id = ?")
                 .bind(password)
@@ -585,6 +588,10 @@ async fn change_user(
                 .execute(&mut *db)
                 .await?;
             sqlx::query("DELETE FROM mittab_rust_session WHERE user_id = ?")
+                .bind(id)
+                .execute(&mut *db)
+                .await?;
+            sqlx::query("DELETE FROM mittab_staff_invite_token WHERE user_id = ?")
                 .bind(id)
                 .execute(db)
                 .await?;
@@ -599,7 +606,10 @@ async fn change_user(
             delete_user(db, id).await?;
             return Ok(id);
         }
-    }
+        Some(existing)
+    } else {
+        None
+    };
 
     let username = username(fields);
     let first = if canonical_add {
@@ -643,13 +653,17 @@ async fn change_user(
     } else {
         sqlx::query("INSERT INTO auth_user (username, first_name, last_name, email, is_staff, is_active, is_superuser, password, date_joined)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6))")
-            .bind(username).bind(first).bind(last).bind(email).bind(staff).bind(active).bind(elevated).bind(password)
+            .bind(&username).bind(first).bind(last).bind(email).bind(staff).bind(active).bind(elevated).bind(password)
             .execute(&mut *db).await?
     };
     let saved = saved_id(id, result)?;
+    let mut last_login_updated = false;
     if id.is_some() {
         for (field, required) in [("last_login", false), ("date_joined", true)] {
             if let Some(date) = submitted_date(fields, field, required).map_err(Error::Invalid)? {
+                if field == "last_login" {
+                    last_login_updated = true;
+                }
                 sqlx::query(AssertSqlSafe(format!(
                     "UPDATE auth_user SET {field} = ? WHERE id = ?"
                 )))
@@ -659,6 +673,22 @@ async fn change_user(
                 .await?;
             }
         }
+    }
+    if let Some((prev_username, prev_email, prev_active, prev_staff, prev_superuser, _)) =
+        previous_user
+        && (!active
+            || !staff
+            || prev_username != username
+            || prev_email != email
+            || prev_active != active
+            || prev_staff != staff
+            || prev_superuser != elevated
+            || last_login_updated)
+    {
+        sqlx::query("DELETE FROM mittab_staff_invite_token WHERE user_id = ?")
+            .bind(saved)
+            .execute(&mut *db)
+            .await?;
     }
     let id = saved;
     apply_membership(
@@ -714,6 +744,8 @@ async fn delete_user(db: &mut MySqlConnection, id: i32) -> Result<(), sqlx::Erro
         "auth_user_groups",
         "auth_user_user_permissions",
         "django_admin_log",
+        "mittab_rust_session",
+        "mittab_staff_invite_token",
         "tab_usertournamentsetuppreference",
     ] {
         let query = format!("DELETE FROM {table} WHERE user_id = ?");

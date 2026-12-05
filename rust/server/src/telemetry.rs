@@ -32,11 +32,18 @@ pub fn init() -> Option<ClientInitGuard> {
         .or_else(|_| std::env::var("MITTAB_ENV"))
         .ok()
         .map(Cow::Owned);
-    let release = std::env::var("SENTRY_RELEASE").ok().map(Cow::Owned);
+    let release = std::env::var("SENTRY_RELEASE")
+        .or_else(|_| std::env::var("MITTAB_SOURCE_REVISION"))
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(Cow::Owned);
     let mut options = ClientOptions::default()
         .traces_sample_rate(traces_sample_rate)
         .default_integrations(false)
         .send_default_pii(false);
+    options.integrations.push(std::sync::Arc::new(
+        sentry::integrations::panic::PanicIntegration::new(),
+    ));
     options.dsn = Some(dsn);
     options.environment = environment;
     options.release = release;

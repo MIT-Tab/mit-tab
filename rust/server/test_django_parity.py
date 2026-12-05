@@ -12356,3 +12356,112 @@ def test_all_django_non_admin_urls_have_rust_routes():
                 missing.append(path)
         assert not missing, f"Django URLs missing Rust routes: {missing}"
 
+
+@pytest.mark.django_db(transaction=True)
+def test_native_staff_invite_tokens_invalidate_on_account_changes(html_assets):
+    tab = legacy_tab_session("invite-invalidation-tab")
+    TabSettings.set("cur_round", 1)
+    TabSettings.set("start_tournament_wizard_completed", 1)
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
+    deliveries = []
+    with mock_registration_directory(deliveries) as fixture, rust_server(overrides={
+            **html_assets,
+            "MITTAB_SCHOOL_DIRECTORY_URL": "",
+            "AWS_SES_ACCESS_KEY_ID": "fixture-access",
+            "AWS_SES_SECRET_ACCESS_KEY": "fixture-secret",
+            "MITTAB_SES_ENDPOINT": fixture,
+            "EMAIL_FROM_ADDRESS": "tab@example.test",
+            "MITTAB_PUBLIC_URL": "https://tournament.example.test",
+    }) as port:
+        status, headers, _ = request(port, "/staff/invite/", cookie=tab)
+        assert status == 200
+        csrf = load_cookies(headers)["csrftoken"].value
+
+        def post(path, fields, session=None):
+            cookie_header = (f"sessionid={session}; " if session else "") + f"csrftoken={csrf}"
+            return request(port, path, method="POST", extra_headers={"Cookie": cookie_header},
+                           form={"csrfmiddlewaretoken": csrf, **fields})
+
+        def send_invite(username, email):
+            before = len(deliveries)
+            resp = post("/staff/invite/", {
+                "email": email,
+                "username": username,
+                "permission_preset": "full_tab_staff",
+            }, tab)
+            assert resp[0] == 302, (resp[0], resp[2])
+            assert len(deliveries) == before + 1
+            text = deliveries[-1]["Content"]["Simple"]["Body"]["Text"]["Data"]
+            invite_path = re.search(
+                r"https://tournament\.example\.test(/public/staff-invite/[^\s]+)", text
+            ).group(1)
+            user = get_user_model().objects.get(username=username)
+            assert request(port, invite_path)[0] == 200
+            assert b"New password confirmation:" in request(port, invite_path)[2]
+            return user, invite_path
+
+        def admin_change_fields(user_id):
+            edit_status, _, edit_body = request(port, f"/admin/auth/user/{user_id}/change/", cookie=tab)
+            assert edit_status == 200
+            version = re.search(rb'name="_mittab_version" value="([^"]+)"', edit_body)
+            fields = {}
+            if version:
+                fields["_mittab_version"] = version.group(1).decode()
+            for name in ("username", "first_name", "last_name", "email", "date_joined_0", "date_joined_1"):
+                match = re.search(rf'name="{name}"[^>]*value="([^"]*)"'.encode(), edit_body)
+                if match:
+                    fields[name] = unescape(match.group(1).decode())
+            for flag in ("is_active", "is_staff", "is_superuser"):
+                if re.search(rf'name="{flag}"[^>]*checked'.encode(), edit_body):
+                    fields[flag] = "on"
+            return fields
+
+        setup = {"new_password1": "attacker_phrase_99#", "new_password2": "attacker_phrase_99#"}
+
+        # 1. Admin password change invalidates invite token
+        user_pw, path_pw = send_invite("inv-pw-user", "inv-pw@example.test")
+        pw_resp = post(f"/admin/auth/user/{user_pw.id}/password/", {
+            "password1": "legit_admin_pw_123#",
+            "password2": "legit_admin_pw_123#",
+        }, tab)
+        assert pw_resp[0] == 302
+        assert b"has already been used" in request(port, path_pw)[2]
+        assert post(path_pw, setup)[0] == 200
+        user_pw.refresh_from_db()
+        assert user_pw.check_password("legit_admin_pw_123#")
+
+        # 2. Admin email correction invalidates invite token
+        user_email, path_email = send_invite("inv-email-user", "typo@example.test")
+        email_fields = admin_change_fields(user_email.id)
+        email_fields["email"] = "corrected@example.test"
+        assert post(f"/admin/auth/user/{user_email.id}/change/", email_fields, tab)[0] == 302
+        assert b"has already been used" in request(port, path_email)[2]
+        assert post(path_email, setup)[0] == 200
+        user_email.refresh_from_db()
+        assert not user_email.has_usable_password()
+
+        # 3. Admin username change invalidates invite token
+        user_name, path_name = send_invite("inv-name-user", "inv-name@example.test")
+        name_fields = admin_change_fields(user_name.id)
+        name_fields["username"] = "inv-renamed-user"
+        assert post(f"/admin/auth/user/{user_name.id}/change/", name_fields, tab)[0] == 302
+        assert b"has already been used" in request(port, path_name)[2]
+
+        # 4. Deactivating and reactivating keeps old invite token permanently invalid
+        user_active, path_active = send_invite("inv-active-user", "inv-active@example.test")
+        active_fields = admin_change_fields(user_active.id)
+        active_fields.pop("is_active", None)
+        assert post(f"/admin/auth/user/{user_active.id}/change/", active_fields, tab)[0] == 302
+        reactivate_fields = admin_change_fields(user_active.id)
+        reactivate_fields["is_active"] = "on"
+        assert post(f"/admin/auth/user/{user_active.id}/change/", reactivate_fields, tab)[0] == 302
+        assert b"has already been used" in request(port, path_active)[2]
+
+        # 5. Direct database / out-of-band account mutation also invalidates token hash
+        user_db, path_db = send_invite("inv-db-user", "inv-db@example.test")
+        get_user_model().objects.filter(pk=user_db.id).update(email="changed-out-of-band@example.test")
+        assert b"has already been used" in request(port, path_db)[2]
+        assert post(path_db, setup)[0] == 200
+
+

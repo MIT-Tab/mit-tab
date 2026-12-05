@@ -45,15 +45,19 @@ Restart the server after changing Rust code or compiled templates.
 | --- | --- | --- |
 | `MITTAB_RUST_LISTEN` | `127.0.0.1:8000` (`0.0.0.0:${PORT:-8000}` in `bin/start-server.sh`) | Bind address for HTTP traffic |
 | `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD` | `127.0.0.1`, `3306`, `mittab`, `root`, empty | MySQL connection parameters |
+| `MYSQL_SHARED_CLUSTER` | `false` | Enables shared-MySQL pool bounds: defaults `MITTAB_DATABASE_POOL_SIZE` to `GUNICORN_WORKERS * GUNICORN_CONNECTIONS` (or `2` if unset, leaving 2 connections free for backup/restore), acquire timeout to `10s`, and idle timeout to `30s` |
+| `MITTAB_DATABASE_POOL_SIZE` | `10` (standalone) or shared-cluster budget | Explicit MySQL connection pool size (`1..=64`) |
+| `MITTAB_DATABASE_ACQUIRE_TIMEOUT_SECONDS` | `5` (standalone) / `10` (shared) | MySQL pool connection acquire timeout (`1..=300`) |
+| `MITTAB_DATABASE_IDLE_TIMEOUT_SECONDS` | SQLx default (standalone) / `30` (shared) | Idle MySQL connection eviction timeout (`1..=3600`) |
 | `MYSQL_SSL_CA` / `MYSQL_CA_CERT` / `MYSQL_SSL_FILENAME` | `tmp/digitalocean-db-ca.pem` | TLS CA bundle required for non-loopback MySQL hosts (`VerifyIdentity`). `bin/start-server.sh` materializes `MYSQL_CA_CERT` or bootstraps managed `*.db.ondigitalocean.com` CAs when no explicit CA is configured. |
 | `MITTAB_STATIC_ROOT` | `staticfiles` | Directory served at `/static/` |
 | `MITTAB_WEBPACK_STATS` | `webpack-stats.json` | Webpack manifest read for asset tags |
-| `MITTAB_DJANGO_SECRET_KEY` | unset | Enables reading existing Django-signed cookies/sessions and staff invite links during cutover |
+| `MITTAB_DJANGO_SECRET_KEY` | unset | Optional key for reading legacy Django-signed cookies and invite links during cutover (see Cutover and rollback) |
 | `MITTAB_DISABLE_ORIGIN_CACHE` | `0` | Set to `1` to bypass the in-process public page cache |
 | `MITTAB_SHARED_PUBLIC_CACHE` | `1` | Emits `Cache-Control: public, max-age=10, s-maxage=10, must-revalidate` and `Vary: Cookie` on anonymous public HTML GET/HEAD 200 responses; set to `0` to send `private, no-store` |
 | `BACKUP_STORAGE`, `BACKUP_PREFIX`, `BACKUP_BUCKET`, `BACKUP_S3_ENDPOINT`, `AWS_*` | local `mittab/backups` | Local or S3-compatible backup storage |
 | `AWS_SES_*`, `MITTAB_PUBLIC_URL`, `AWS_MAILMANAGER_ADDRESS_LIST` | unset | Outbound SES email configuration |
-| `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` | unset | Error and transaction telemetry (route patterns only; no PII) |
+| `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (falls back to `MITTAB_SOURCE_REVISION`), `SENTRY_TRACES_SAMPLE_RATE` | unset (`SENTRY_TRACES_SAMPLE_RATE` defaults to `1.0`) | Error, panic, and transaction telemetry (route patterns only; no PII) |
 | `TAB_PASSWORD`, `ENTRY_PASSWORD` | unset | Initial passwords used by `mittab-server init` |
 
 ## Containers and deployment
@@ -78,9 +82,11 @@ runtime container image also pins OpenSSL 3.5+ (`debian:trixie-slim`) for
 ## Cutover and rollback
 
 - **Adopting an existing Django database**: Point `mittab-server` at the
-  existing MySQL database and set `MITTAB_DJANGO_SECRET_KEY` to Django's
-  `SECRET_KEY` so existing signed sessions, CSRF cookies, and staff invitation
-  tokens continue to work seamlessly across cutover.
+  existing MySQL database. Leave `MITTAB_DJANGO_SECRET_KEY` unset unless the
+  existing tournament deployed a private per-tournament Django `SECRET_KEY`;
+  do not configure the public default key checked into `mittab/settings.py`.
+  Leaving `MITTAB_DJANGO_SECRET_KEY` unset requires signed-in staff to sign in
+  again once after cutover and invalidates pre-cutover Django invite links.
 - **Rollback**: A database originally created and migrated by Django can be
   rolled back to Django directly. A fresh database initialized solely by
   `mittab-server init` does not populate Django's `django_migrations` history

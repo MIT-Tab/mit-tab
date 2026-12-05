@@ -79,6 +79,10 @@ pub async fn sign_in(
     let Ok(token) = native_session::create(&app.db, account.id, &account.password).await else {
         return unavailable();
     };
+    let _ = sqlx::query("DELETE FROM mittab_staff_invite_token WHERE user_id = ?")
+        .bind(account.id)
+        .execute(&app.db)
+        .await;
     if let Some(previous) = cookie(&headers, "sessionid")
         && native_session::remove(&app.db, previous).await.is_err()
     {
@@ -354,9 +358,11 @@ pub fn secure_request(headers: &HeaderMap) -> bool {
 }
 
 pub fn valid_csrf(headers: &HeaderMap, submitted: &str) -> bool {
+    use subtle::ConstantTimeEq;
+
     same_origin(headers, secure_request(headers))
         && cookie(headers, "csrftoken").is_some_and(|value| {
-            if valid_csrf_token(value) && value == submitted {
+            if valid_csrf_token(value) && bool::from(value.as_bytes().ct_eq(submitted.as_bytes())) {
                 return true;
             }
             let Some((mask, encoded)) = submitted.split_at_checked(DJANGO_CSRF_LENGTH) else {
@@ -365,7 +371,11 @@ pub fn valid_csrf(headers: &HeaderMap, submitted: &str) -> bool {
             django_csrf_code(value)
                 && django_csrf_code(mask)
                 && django_csrf_code(encoded)
-                && mask_csrf(value, mask) == submitted
+                && bool::from(
+                    mask_csrf(value, mask)
+                        .as_bytes()
+                        .ct_eq(submitted.as_bytes()),
+                )
         })
 }
 

@@ -146,6 +146,9 @@ pub async fn list(
     }
     let result = async {
         let mut db = app.db.begin().await?;
+        if !access::board_access_open_on(&mut db).await? {
+            return Ok(access::board_closed());
+        }
         let snapshots = board_snapshot::capture(&mut db, Pairings::Outround).await?;
         let history = board_snapshot::histories(&mut db, "outround").await?;
         let teams = seeds(&mut db).await?;

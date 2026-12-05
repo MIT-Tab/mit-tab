@@ -441,8 +441,22 @@ pub async fn send(
             .await
             .map_err(|_| DATABASE)?;
     }
+    let (current_username, current_email, current_password, current_last_login) =
+        sqlx::query_as::<_, (String, String, String, Option<NaiveDateTime>)>(
+            "SELECT username, email, password, last_login FROM auth_user WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| DATABASE)?;
     let token = passwords::random_secret()?;
-    let hash = digest::digest(&digest::SHA256, token.as_bytes());
+    let hash = invite_token_hash(
+        &token,
+        &current_username,
+        &current_email,
+        &current_password,
+        current_last_login,
+    );
     sqlx::query(
         "INSERT INTO mittab_staff_invite_token (user_id, token_hash, expires_at)
          VALUES (?, ?, UTC_TIMESTAMP(6) + INTERVAL 3 DAY)
@@ -554,7 +568,7 @@ async fn valid_user(
         return Ok(None);
     };
     if login::valid_csrf_token(token) {
-        let hash = digest::digest(&digest::SHA256, token.as_bytes());
+        let hash = invite_token_hash(token, &username, &email, &password, last_login);
         let found: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM mittab_staff_invite_token WHERE user_id = ? AND token_hash = ? AND expires_at > UTC_TIMESTAMP(6))",
         )
@@ -569,6 +583,31 @@ async fn valid_user(
         .as_ref()
         .filter(|secret| legacy_valid(secret.as_bytes(), id, token, &password, &email, last_login))
         .map(|_| username))
+}
+
+fn invite_token_hash(
+    token: &str,
+    username: &str,
+    email: &str,
+    password: &str,
+    last_login: Option<NaiveDateTime>,
+) -> digest::Digest {
+    let login = last_login
+        .map(|value| value.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+        .unwrap_or_default();
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    for field in [
+        "mittab-staff-invite-v2",
+        token,
+        username,
+        email,
+        password,
+        &login,
+    ] {
+        ctx.update(&(field.len() as u64).to_be_bytes());
+        ctx.update(field.as_bytes());
+    }
+    ctx.finish()
 }
 
 fn legacy_valid(
