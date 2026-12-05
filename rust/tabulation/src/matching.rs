@@ -38,18 +38,44 @@ pub fn maximum_matching(
         return Err(MatchError::TooManyVertices);
     }
 
-    let mut seen = HashSet::with_capacity(edges.len());
     let weight_limit = f64::MAX / 4.0 / (vertex_count.max(1) as f64);
-    for edge in edges {
-        let (first, second) = edge.vertices();
-        if first == second || first >= vertex_count || second >= vertex_count {
-            return Err(MatchError::InvalidEndpoints);
+    if vertex_count <= 4096 {
+        let bit_words = (vertex_count * vertex_count).div_ceil(64);
+        let mut seen = vec![0_u64; bit_words];
+        for edge in edges {
+            let (first, second) = edge.vertices();
+            if first == second || first >= vertex_count || second >= vertex_count {
+                return Err(MatchError::InvalidEndpoints);
+            }
+            if !edge.weight.is_finite() || edge.weight.abs() > weight_limit {
+                return Err(MatchError::InvalidWeight);
+            }
+            let (lo, hi) = if first < second {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let bit = lo * vertex_count + hi;
+            let mask = 1_u64 << (bit & 63);
+            let slot = &mut seen[bit >> 6];
+            if *slot & mask != 0 {
+                return Err(MatchError::DuplicateEdge);
+            }
+            *slot |= mask;
         }
-        if !edge.weight.is_finite() || edge.weight.abs() > weight_limit {
-            return Err(MatchError::InvalidWeight);
-        }
-        if !seen.insert((first.min(second), first.max(second))) {
-            return Err(MatchError::DuplicateEdge);
+    } else {
+        let mut seen = HashSet::with_capacity(edges.len());
+        for edge in edges {
+            let (first, second) = edge.vertices();
+            if first == second || first >= vertex_count || second >= vertex_count {
+                return Err(MatchError::InvalidEndpoints);
+            }
+            if !edge.weight.is_finite() || edge.weight.abs() > weight_limit {
+                return Err(MatchError::InvalidWeight);
+            }
+            if !seen.insert((first.min(second), first.max(second))) {
+                return Err(MatchError::DuplicateEdge);
+            }
         }
     }
     if edges.is_empty() {
@@ -105,7 +131,7 @@ enum DeltaAction {
 
 impl<'a> Matcher<'a> {
     fn new(count: usize, edges: &'a [Edge]) -> Self {
-        let mut endpoints = Vec::new();
+        let mut endpoints = Vec::with_capacity(edges.len() * 2);
         let mut neighbors = vec![Vec::new(); count];
         let mut max_weight = 0.0_f64;
         for (index, edge) in edges.iter().enumerate() {
@@ -130,7 +156,7 @@ impl<'a> Matcher<'a> {
             blossoms,
             unused_blossoms: (count..2 * count).collect(),
             allowable: vec![false; edges.len()],
-            queue: Vec::new(),
+            queue: Vec::with_capacity(count),
         }
     }
 
@@ -173,7 +199,15 @@ impl<'a> Matcher<'a> {
             self.blossoms[slot].best_edge = None;
         }
         match label {
-            Label::Even => self.queue.extend(self.leaves(blossom)),
+            Label::Even => {
+                if blossom < self.vertex_count() {
+                    self.queue.push(blossom);
+                } else {
+                    let mut leaves = Vec::new();
+                    self.append_leaves(blossom, &mut leaves);
+                    self.queue.extend(leaves);
+                }
+            }
             Label::Odd => {
                 let mate = self.mate[self.blossoms[blossom].base.unwrap()].unwrap();
                 self.assign_label(self.endpoints[mate], Label::Even, Some(mate ^ 1));

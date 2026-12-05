@@ -13,6 +13,7 @@ use axum::{
     response::Response,
 };
 use sqlx::{MySql, MySqlConnection, QueryBuilder};
+use tokio::sync::Notify;
 
 use crate::{App, legacy_session::Actor, publication, settings::Settings, unavailable};
 
@@ -73,15 +74,11 @@ const SCORES: Dependency = (
     "tab_roundstats",
     "id, debater_id, round_id, speaks, ranks, debater_role",
 );
-// Ballot scores are the largest input to the rankings cache. Fixed-width
-// SQL types and a hex-encoded role make the separators unambiguous.
-const SCORE_VERSION: &str = "(SELECT IF(COUNT(*) > 16384, NULL,
-    UNHEX(SHA2(COALESCE(JSON_ARRAYAGG(score_row), ''), 256)))
-    FROM (
-        SELECT CONCAT_WS(':', id, debater_id, round_id, speaks, ranks,
-                         COALESCE(HEX(debater_role), '~')) AS score_row
-        FROM tab_roundstats ORDER BY id LIMIT 16385
-    ) AS ballot_scores)";
+// Ballot scores are the largest input to the rankings cache. Streaming BIT_XOR
+// over fixed-width SHA-256 digests avoids any row-count cap or aggregation memory cliff.
+const SCORE_VERSION: &str = "(SELECT BIT_XOR(UNHEX(SHA2(
+    CONCAT_WS(':', id, debater_id, round_id, speaks, ranks, COALESCE(HEX(debater_role), '~')),
+    256))) FROM tab_roundstats)";
 const SCHOOLS: Dependency = ("tab_school", "id, name");
 const JUDGES: Dependency = ("tab_judge", "id, name");
 const ROOMS: Dependency = ("tab_room", "id, name");
@@ -356,12 +353,22 @@ impl Audience {
 
 struct Entry {
     version: Vec<u8>,
+    verified_at: Instant,
     fresh_until: Instant,
     stale_until: Instant,
     refreshing: Arc<AtomicBool>,
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+}
+
+impl Entry {
+    fn response(&self) -> Response {
+        let mut response = Response::new(Body::from(self.body.clone()));
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.headers.clone();
+        response
+    }
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -385,6 +392,41 @@ enum Lookup {
     Miss,
 }
 
+enum Flight<G> {
+    Leader(G),
+    Wait(Arc<Notify>),
+}
+
+struct RenderFlightGuard {
+    cache: Arc<PublicCache>,
+    key: Key,
+}
+
+impl Drop for RenderFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.cache.0.lock()
+            && let Some(notify) = cache.render_in_flight.remove(&self.key)
+        {
+            notify.notify_waiters();
+        }
+    }
+}
+
+struct VersionFlightGuard {
+    cache: Arc<PublicCache>,
+    page: Page,
+}
+
+impl Drop for VersionFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.cache.0.lock()
+            && let Some(notify) = cache.version_in_flight.remove(&self.page)
+        {
+            notify.notify_waiters();
+        }
+    }
+}
+
 struct BracketEntry {
     expires: Instant,
     data: Option<String>,
@@ -393,13 +435,23 @@ struct BracketEntry {
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<Key, Entry>,
+    total_body_bytes: usize,
     brackets: HashMap<String, BracketEntry>,
     generations: HashMap<Page, u64>,
+    verified_versions: HashMap<Page, (Vec<u8>, Instant)>,
+    version_in_flight: HashMap<Page, Arc<Notify>>,
+    render_in_flight: HashMap<Key, Arc<Notify>>,
 }
 
 impl CacheState {
     fn generation(&self, page: Page) -> u64 {
         self.generations.get(&page).copied().unwrap_or_default()
+    }
+
+    fn remove_entry(&mut self, key: &Key) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_body_bytes = self.total_body_bytes.saturating_sub(removed.body.len());
+        }
     }
 }
 
@@ -409,13 +461,88 @@ pub struct PublicCache(Mutex<CacheState>);
 impl PublicCache {
     pub fn evict(&self, page: Page) {
         if let Ok(mut cache) = self.0.lock() {
-            cache.entries.retain(|key, _| key.page != page);
+            let mut removed_bytes = 0;
+            cache.entries.retain(|key, entry| {
+                if key.page == page {
+                    removed_bytes += entry.body.len();
+                    false
+                } else {
+                    true
+                }
+            });
+            cache.total_body_bytes = cache.total_body_bytes.saturating_sub(removed_bytes);
+            cache.verified_versions.remove(&page);
             *cache.generations.entry(page).or_default() += 1;
         }
     }
 
+    pub fn evict_all(&self) {
+        if let Ok(mut cache) = self.0.lock() {
+            let pages: Vec<Page> = cache
+                .entries
+                .keys()
+                .map(|key| key.page)
+                .chain(cache.verified_versions.keys().copied())
+                .chain(cache.generations.keys().copied())
+                .collect();
+            cache.entries.clear();
+            cache.total_body_bytes = 0;
+            cache.brackets.clear();
+            cache.verified_versions.clear();
+            for page in pages {
+                *cache.generations.entry(page).or_default() += 1;
+            }
+        }
+    }
+
+    pub fn evict_inround_pairings(&self) {
+        if let Ok(cache) = self.0.lock() {
+            let pages: Vec<Page> = cache
+                .entries
+                .keys()
+                .map(|key| key.page)
+                .filter(|page| {
+                    matches!(
+                        page,
+                        Page::Pairings(_)
+                            | Page::MissingBallots
+                            | Page::Home
+                            | Page::TabCards
+                            | Page::TeamRankings
+                            | Page::SpeakerRankings
+                            | Page::Ballots
+                            | Page::LiveResults
+                            | Page::StaffTeamRankings
+                            | Page::StaffSpeakerRankings
+                    )
+                })
+                .collect();
+            drop(cache);
+            for page in pages {
+                self.evict(page);
+            }
+            for page in [
+                Page::Pairings(None),
+                Page::MissingBallots,
+                Page::Home,
+                Page::TabCards,
+                Page::TeamRankings,
+                Page::SpeakerRankings,
+                Page::Ballots,
+                Page::LiveResults,
+            ] {
+                self.evict(page);
+            }
+        }
+    }
+
     pub fn evict_outround_publication(&self, division: i32) {
-        for page in [Page::Outrounds(division), Page::Home, Page::TabCards] {
+        for page in [
+            Page::Outrounds(division),
+            Page::Home,
+            Page::TabCards,
+            Page::LiveResults,
+        ] {
             self.evict(page);
         }
     }
@@ -473,45 +600,130 @@ impl PublicCache {
             .is_ok_and(|cache| cache.entries.contains_key(key))
     }
 
+    fn get_within_revalidate_window(
+        &self,
+        key: &Key,
+        now: Instant,
+        revalidate_window: Duration,
+    ) -> Option<Response> {
+        if revalidate_window.is_zero() {
+            return None;
+        }
+        let cache = self.0.lock().ok()?;
+        let entry = cache.entries.get(key)?;
+        if entry.fresh_until > now
+            && now.saturating_duration_since(entry.verified_at) < revalidate_window
+        {
+            Some(entry.response())
+        } else {
+            None
+        }
+    }
+
+    fn recent_verified_version(
+        &self,
+        page: Page,
+        now: Instant,
+        revalidate_window: Duration,
+    ) -> Option<Vec<u8>> {
+        if revalidate_window.is_zero() {
+            return None;
+        }
+        let cache = self.0.lock().ok()?;
+        let (version, verified_at) = cache.verified_versions.get(&page)?;
+        (now.saturating_duration_since(*verified_at) < revalidate_window).then(|| version.clone())
+    }
+
+    fn record_verified_version(&self, page: Page, generation: u64, version: Vec<u8>, now: Instant) {
+        if let Ok(mut cache) = self.0.lock()
+            && cache.generation(page) == generation
+        {
+            cache.verified_versions.insert(page, (version, now));
+        }
+    }
+
+    fn begin_version_flight(self: &Arc<Self>, page: Page) -> Flight<VersionFlightGuard> {
+        let Ok(mut cache) = self.0.lock() else {
+            return Flight::Leader(VersionFlightGuard {
+                cache: self.clone(),
+                page,
+            });
+        };
+        if let Some(notify) = cache.version_in_flight.get(&page) {
+            return Flight::Wait(notify.clone());
+        }
+        cache
+            .version_in_flight
+            .insert(page, Arc::new(Notify::new()));
+        Flight::Leader(VersionFlightGuard {
+            cache: self.clone(),
+            page,
+        })
+    }
+
+    fn begin_render_flight(self: &Arc<Self>, key: &Key) -> Flight<RenderFlightGuard> {
+        let Ok(mut cache) = self.0.lock() else {
+            return Flight::Leader(RenderFlightGuard {
+                cache: self.clone(),
+                key: key.clone(),
+            });
+        };
+        if let Some(notify) = cache.render_in_flight.get(key) {
+            return Flight::Wait(notify.clone());
+        }
+        cache
+            .render_in_flight
+            .insert(key.clone(), Arc::new(Notify::new()));
+        Flight::Leader(RenderFlightGuard {
+            cache: self.clone(),
+            key: key.clone(),
+        })
+    }
+
     fn get(&self, key: &Key, version: &[u8]) -> Lookup {
-        let Ok(cache) = self.0.lock() else {
+        let Ok(mut cache) = self.0.lock() else {
             return Lookup::Miss;
         };
-        let Some(entry) = cache.entries.get(key) else {
+        let Some(entry) = cache.entries.get_mut(key) else {
             return Lookup::Miss;
         };
         let now = Instant::now();
         if entry.version != version || entry.stale_until <= now {
             return Lookup::Miss;
         }
+        entry.verified_at = now;
         if entry.fresh_until <= now && !entry.refreshing.swap(true, Ordering::Relaxed) {
             return Lookup::Refresh(Refresh(entry.refreshing.clone()));
         }
-        let mut response = Response::new(Body::from(entry.body.clone()));
-        *response.status_mut() = entry.status;
-        *response.headers_mut() = entry.headers.clone();
-        Lookup::Hit(response)
+        Lookup::Hit(entry.response())
     }
 
     fn insert(&self, key: Key, generation: u64, entry: Entry) {
         const MAX_ENTRIES: usize = 128;
+        const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
         let Ok(mut cache) = self.0.lock() else {
             return;
         };
         if cache.generation(key.page) != generation {
             return;
         }
-        let cache = &mut cache.entries;
-        if cache.len() >= MAX_ENTRIES
-            && !cache.contains_key(&key)
+        cache.remove_entry(&key);
+        let incoming_bytes = entry.body.len();
+        while (cache.entries.len() >= MAX_ENTRIES
+            || cache.total_body_bytes.saturating_add(incoming_bytes) > MAX_CACHE_BYTES)
             && let Some(expiring) = cache
+                .entries
                 .iter()
                 .min_by_key(|(_, value)| value.stale_until)
                 .map(|(key, _)| key.clone())
         {
-            cache.remove(&expiring);
+            cache.remove_entry(&expiring);
         }
-        cache.insert(key, entry);
+        cache
+            .verified_versions
+            .insert(key.page, (entry.version.clone(), entry.verified_at));
+        cache.total_body_bytes = cache.total_body_bytes.saturating_add(incoming_bytes);
+        cache.entries.insert(key, entry);
     }
 }
 
@@ -554,6 +766,45 @@ pub async fn live_results(
         .unwrap_or_else(|_| unavailable())
 }
 
+async fn load_coalesced_version(app: &App, page: Page) -> Option<Vec<u8>> {
+    let now = Instant::now();
+    if let Some(version) =
+        app.public_cache
+            .recent_verified_version(page, now, app.cache_revalidate_window)
+    {
+        return Some(version);
+    }
+    match app.public_cache.begin_version_flight(page) {
+        Flight::Wait(notify) => {
+            notify.notified().await;
+            app.public_cache.recent_verified_version(
+                page,
+                Instant::now(),
+                app.cache_revalidate_window.max(Duration::from_millis(50)),
+            )
+        }
+        Flight::Leader(_guard) => {
+            let generation = app.public_cache.generation(page)?;
+            let mut db = app.db.acquire().await.ok()?;
+            match page.version(&mut db).await {
+                Ok(version) => {
+                    app.public_cache.record_verified_version(
+                        page,
+                        generation,
+                        version.clone(),
+                        Instant::now(),
+                    );
+                    Some(version)
+                }
+                Err(error) => {
+                    eprintln!("Public cache version check failed: {error}");
+                    None
+                }
+            }
+        }
+    }
+}
+
 async fn render_response(
     app: &App,
     actor: Actor,
@@ -573,26 +824,52 @@ async fn render_response(
             source,
         });
 
-    // A warm page needs one consistent SQL read. Only rendering a cache miss
-    // needs a transaction spanning the revision query and the page queries.
     let mut refresh = None;
-    if let Some(key) = &cache_key
-        && app.public_cache.has_entry(key)
-    {
-        let cached = async {
-            let mut db = app.db.acquire().await?;
-            let version = page.version(&mut db).await?;
-            Ok::<_, sqlx::Error>(app.public_cache.get(key, &version))
-        }
-        .await
-        .unwrap_or(Lookup::Miss);
-        match cached {
-            Lookup::Hit(response) => return Ok(response),
-            Lookup::Refresh(guard) => refresh = Some(guard),
-            Lookup::Miss => {}
+    let mut render_guard = None;
+    if let Some(key) = &cache_key {
+        let mut waited_for_leader = false;
+        loop {
+            // Fast path: warm entry within the bounded revalidation window requires zero DB reads.
+            if let Some(response) = app.public_cache.get_within_revalidate_window(
+                key,
+                Instant::now(),
+                app.cache_revalidate_window,
+            ) {
+                return Ok(response);
+            }
+            // Coalesced validation: if an entry exists, check its version with at most one DB query
+            // per page across concurrent callers.
+            if app.public_cache.has_entry(key)
+                && let Some(version) = load_coalesced_version(app, page).await
+            {
+                match app.public_cache.get(key, &version) {
+                    Lookup::Hit(response) => return Ok(response),
+                    Lookup::Refresh(guard) => {
+                        refresh = Some(guard);
+                        break;
+                    }
+                    Lookup::Miss => {}
+                }
+            }
+            // Single-flight for cold misses and version-changed entries: followers wait before
+            // acquiring a DB connection so bursts cannot stampede the connection pool.
+            match app.public_cache.begin_render_flight(key) {
+                Flight::Leader(guard) => {
+                    render_guard = Some(guard);
+                    break;
+                }
+                Flight::Wait(notify) => {
+                    notify.notified().await;
+                    if waited_for_leader {
+                        break;
+                    }
+                    waited_for_leader = true;
+                }
+            }
         }
     }
 
+    let _render_guard = render_guard;
     // Force Refresh must also invalidate an in-flight render using old data.
     let generation = cache_key
         .as_ref()
@@ -602,7 +879,13 @@ async fn render_response(
         crate::staff_pairing::lock_round_if_configured(&mut db).await?;
     }
     let version = if cache_key.is_some() {
-        page.version(&mut db).await.ok()
+        match page.version(&mut db).await {
+            Ok(version) => Some(version),
+            Err(error) => {
+                eprintln!("Public cache version query failed during render: {error}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -637,13 +920,14 @@ async fn render_response(
         return Ok(response);
     }
     let (mut parts, body) = response.into_parts();
-    const MAX_BODY: usize = 1024 * 1024;
-    // These handlers return fixed bodies. Streamed or large responses stay live.
+    const MAX_BODY: usize = 4 * 1024 * 1024;
+    // These handlers return fixed bodies. Streamed or oversized responses stay live.
     if body
         .size_hint()
         .upper()
         .is_none_or(|size| size > MAX_BODY as u64)
     {
+        eprintln!("Public cache skipped oversized or streamed response.");
         return Ok(Response::from_parts(parts, body));
     }
     let body = to_bytes(body, MAX_BODY)
@@ -664,7 +948,8 @@ async fn render_response(
             HeaderValue::from_static("public, max-age=10, s-maxage=10, must-revalidate"),
         );
     }
-    let fresh_until = Instant::now() + page.ttl();
+    let now = Instant::now();
+    let fresh_until = now + page.ttl();
     let stale_until = fresh_until
         + if page.is_public_html() {
             page.ttl().max(Duration::from_secs(30))
@@ -676,6 +961,7 @@ async fn render_response(
         generation,
         Entry {
             version,
+            verified_at: now,
             fresh_until,
             stale_until,
             refreshing: Arc::default(),
@@ -704,6 +990,7 @@ mod tests {
         let now = Instant::now();
         let entry = || Entry {
             version: vec![1],
+            verified_at: now,
             fresh_until: now + Duration::from_secs(60),
             stale_until: now + Duration::from_secs(60),
             refreshing: Arc::default(),
@@ -743,6 +1030,7 @@ mod tests {
             0,
             Entry {
                 version: vec![1],
+                verified_at: now,
                 fresh_until: now,
                 stale_until: now + Duration::from_secs(60),
                 refreshing: Arc::default(),
@@ -768,5 +1056,29 @@ mod tests {
         ));
         drop(refresh);
         assert!(matches!(cache.get(&key, &[1]), Lookup::Refresh(_)));
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_concurrent_misses_and_wakes_followers_on_drop() {
+        let cache = Arc::new(PublicCache::default());
+        let key = Key {
+            page: Page::Pairings(None),
+            audience: Audience::Anonymous,
+            source: None,
+        };
+        let Flight::Leader(guard) = cache.begin_render_flight(&key) else {
+            panic!("first caller should become render leader");
+        };
+        let Flight::Wait(notify) = cache.begin_render_flight(&key) else {
+            panic!("concurrent caller should wait behind active leader");
+        };
+        let follower = tokio::spawn(async move {
+            notify.notified().await;
+            true
+        });
+        tokio::task::yield_now().await;
+        drop(guard);
+        assert!(follower.await.unwrap());
+        assert!(matches!(cache.begin_render_flight(&key), Flight::Leader(_)));
     }
 }

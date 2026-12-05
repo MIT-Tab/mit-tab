@@ -9,7 +9,11 @@ use mittab_tabulation::{
 };
 use sqlx::MySqlConnection;
 
-use crate::{settings::Settings, staff_pairing::ChangeError, tournament_data::TournamentData};
+use crate::{
+    settings::Settings,
+    staff_pairing::{ChangeError, run_tabulation_cpu},
+    tournament_data::TournamentData,
+};
 
 pub async fn plan(
     db: &mut MySqlConnection,
@@ -97,18 +101,25 @@ pub async fn plan(
             priority_hundredths: priority,
         });
     }
-    let room_specs: Vec<_> = rooms
-        .iter()
-        .map(|&(id, rank_hundredths)| Room {
-            rank_hundredths,
-            tags: tags_by_room.get(&id).map_or(&[], Vec::as_slice),
-        })
-        .collect();
-    let requirements: Vec<_> = pairings
-        .iter()
-        .map(|(id, ..)| required_by_pairing.get(id).map_or(&[][..], Vec::as_slice))
-        .collect();
-    let assignments = assign_rooms(&requirements, &room_specs, seeding).map_err(|error| {
+    let pairings_clone = pairings.clone();
+    let rooms_clone = rooms.clone();
+    let assignments = run_tabulation_cpu(move || {
+        let room_specs: Vec<_> = rooms_clone
+            .iter()
+            .map(|&(id, rank_hundredths)| Room {
+                rank_hundredths,
+                tags: tags_by_room.get(&id).map_or(&[], Vec::as_slice),
+            })
+            .collect();
+        let requirements: Vec<_> = pairings_clone
+            .iter()
+            .map(|(id, ..)| required_by_pairing.get(id).map_or(&[][..], Vec::as_slice))
+            .collect();
+        assign_rooms(&requirements, &room_specs, seeding)
+    })
+    .await
+    .map_err(|()| ChangeError::Storage)?
+    .map_err(|error| {
         let message = match error {
             RoomError::InsufficientRooms { .. } => "Check in more rooms before assigning rooms.",
             _ => "Could not assign a room to every debate.",

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     legacy_random::LegacyRandom,
-    matching::{maximum_matching, Edge, MatchError},
+    matching::{Edge, MatchError, maximum_matching},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -467,10 +467,12 @@ mod tests {
             }
         );
         policy.assign_wings = false;
-        assert!(assign_inround(&debates, &judges, &policy)
-            .unwrap()
-            .iter()
-            .all(|panel| panel.wings.is_empty()));
+        assert!(
+            assign_inround(&debates, &judges, &policy)
+                .unwrap()
+                .iter()
+                .all(|panel| panel.wings.is_empty())
+        );
         assert_eq!(
             assign_inround(&debates, &judges[..1], &policy),
             Err(JudgeError::IncompleteChairs)

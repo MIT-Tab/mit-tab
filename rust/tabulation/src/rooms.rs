@@ -1,6 +1,4 @@
-use std::collections::{HashMap, HashSet};
-
-use crate::matching::{maximum_matching, Edge, MatchError};
+use crate::matching::{Edge, MatchError, maximum_matching};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tag {
@@ -39,23 +37,33 @@ pub fn assign_rooms(
     }
     let mut room_order: Vec<_> = (0..rooms.len()).collect();
     room_order.sort_by_key(|&index| std::cmp::Reverse(rooms[index].rank_hundredths));
-    let room_tags: Vec<HashSet<_>> = room_order
+    let room_tags: Vec<Vec<i64>> = room_order
         .iter()
-        .map(|&index| rooms[index].tags.iter().copied().collect())
+        .map(|&index| {
+            let mut tags = rooms[index].tags.to_vec();
+            tags.sort_unstable();
+            tags.dedup();
+            tags
+        })
         .collect();
 
-    let mut edges = Vec::new();
+    let mut edges = Vec::with_capacity(required.len() * rooms.len());
+    let mut priorities: Vec<(i64, i32)> = Vec::new();
     for (pairing, tags) in required.iter().enumerate() {
-        let priorities: HashMap<_, _> = tags
-            .iter()
-            .map(|tag| (tag.id, tag.priority_hundredths))
-            .collect();
+        priorities.clear();
+        for tag in *tags {
+            if let Some((_, existing)) = priorities.iter_mut().find(|(id, _)| *id == tag.id) {
+                *existing = tag.priority_hundredths;
+            } else {
+                priorities.push((tag.id, tag.priority_hundredths));
+            }
+        }
         for (position, tags) in room_tags.iter().enumerate() {
             let room = &rooms[room_order[position]];
             let missing_priority: i64 = priorities
                 .iter()
-                .filter(|(tag, _)| !tags.contains(tag))
-                .map(|(_, &priority)| i64::from(priority))
+                .filter(|(tag, _)| tags.binary_search(tag).is_err())
+                .map(|(_, priority)| i64::from(*priority))
                 .sum();
             // Room rank earns 100 points per unit and missing tag priority
             // costs 1000 points per unit, both exact in integer hundredths.

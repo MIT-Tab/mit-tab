@@ -1,3 +1,5 @@
+use std::sync::{Arc, LazyLock};
+
 use axum::{
     Extension, Form, Json,
     extract::{Path, State},
@@ -10,7 +12,31 @@ use mittab_tabulation::{
     prelim::Policy,
 };
 use serde::Deserialize;
-use sqlx::{MySqlConnection, QueryBuilder};
+use sqlx::{MySql, MySqlConnection, QueryBuilder};
+use tokio::sync::Semaphore;
+
+static TABULATION_CPU_LIMIT: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(4)));
+
+/// Offloads CPU-intensive tabulation matching onto a bounded blocking pool so
+/// Tokio async workers stay responsive for concurrent public traffic.
+pub async fn run_tabulation_cpu<T, F>(work: F) -> Result<T, ()>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = TABULATION_CPU_LIMIT
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| ())
+}
 
 use crate::{
     App, access,
@@ -458,33 +484,53 @@ async fn apply(
             }
             let mut participants = TournamentData::load(&mut db).await?;
             let policy = policy(&settings, round);
-            let plan = participants
-                .pairing_plan(&policy, settings.integer("lenient_late", 0))
+            let lenient_late = settings.integer("lenient_late", 0);
+            let noshow_teams: Vec<i64> = participants
+                .teams
+                .iter()
+                .filter(|team| !team.checked_in)
+                .map(|team| team.id)
+                .collect();
+            let plan = run_tabulation_cpu(move || participants.pairing_plan(&policy, lenient_late))
+                .await
+                .map_err(|()| ChangeError::Storage)?
                 .map_err(ChangeError::Conflict)?;
-            for team in participants.teams.iter().filter(|team| !team.checked_in) {
-                sqlx::query("INSERT INTO tab_noshow (round_number, no_show_team_id) VALUES (?, ?)")
-                    .bind(round)
-                    .bind(team.id)
-                    .execute(&mut *db)
-                    .await?;
+            for chunk in noshow_teams.chunks(500) {
+                let mut insert = QueryBuilder::<MySql>::new(
+                    "INSERT INTO tab_noshow (round_number, no_show_team_id) ",
+                );
+                insert.push_values(chunk, |mut values, &team_id| {
+                    values.push_bind(round).push_bind(team_id);
+                });
+                insert.build().execute(&mut *db).await?;
             }
-            for bye in plan.byes {
-                sqlx::query("INSERT INTO tab_bye (round_number, bye_team_id) VALUES (?, ?)")
-                    .bind(round)
-                    .bind(bye)
-                    .execute(&mut *db)
-                    .await?;
+            for chunk in plan.byes.chunks(500) {
+                let mut insert =
+                    QueryBuilder::<MySql>::new("INSERT INTO tab_bye (round_number, bye_team_id) ");
+                insert.push_values(chunk, |mut values, &bye| {
+                    values.push_bind(round).push_bind(bye);
+                });
+                insert.build().execute(&mut *db).await?;
             }
-            for debate in plan.debates {
-                let pullup = match debate.pulled_up {
-                    Some(team) if team == debate.government => 1,
-                    Some(_) => 2,
-                    None => 0,
-                };
-                sqlx::query("INSERT INTO tab_round (round_number, pullup, victor, gov_team_id, opp_team_id, rfd)
-                             VALUES (?, ?, 0, ?, ?, '')")
-                    .bind(round).bind(pullup).bind(debate.government).bind(debate.opposition)
-                    .execute(&mut *db).await?;
+            for chunk in plan.debates.chunks(500) {
+                let mut insert = QueryBuilder::<MySql>::new(
+                    "INSERT INTO tab_round (round_number, pullup, victor, gov_team_id, opp_team_id, rfd) ",
+                );
+                insert.push_values(chunk, |mut values, debate| {
+                    let pullup = match debate.pulled_up {
+                        Some(team) if team == debate.government => 1,
+                        Some(_) => 2,
+                        None => 0,
+                    };
+                    values
+                        .push_bind(round)
+                        .push_bind(pullup)
+                        .push_bind(0_i32)
+                        .push_bind(debate.government)
+                        .push_bind(debate.opposition)
+                        .push_bind("");
+                });
+                insert.build().execute(&mut *db).await?;
             }
             sqlx::query("UPDATE tab_tabsettings SET value = ?, value_string = NULL WHERE id = ?")
                 .bind(round + 1)
@@ -513,12 +559,23 @@ async fn apply(
                 .pre_pairing(round, trigger)
                 .await
                 .map_err(ChangeError::Conflict)?;
-            for (pairing, room) in assignments {
-                sqlx::query("UPDATE tab_round SET room_id = ? WHERE id = ?")
-                    .bind(room)
-                    .bind(pairing)
-                    .execute(&mut *db)
-                    .await?;
+            for chunk in assignments.chunks(250) {
+                let mut update =
+                    QueryBuilder::<MySql>::new("UPDATE tab_round SET room_id = CASE id ");
+                for &(pairing, room) in chunk {
+                    update
+                        .push("WHEN ")
+                        .push_bind(pairing)
+                        .push(" THEN ")
+                        .push_bind(room)
+                        .push(" ");
+                }
+                update.push("END WHERE id IN (");
+                let mut ids = update.separated(", ");
+                for &(pairing, _) in chunk {
+                    ids.push_bind(pairing);
+                }
+                update.push(")").build().execute(&mut *db).await?;
             }
             "staff room assignment"
         }
@@ -526,6 +583,7 @@ async fn apply(
     let after = round_audit::capture(&mut db, round).await?;
     round_audit::record(&mut db, &before, &after, user, source).await?;
     db.commit().await?;
+    app.public_cache.evict_inround_pairings();
     Ok(())
 }
 
@@ -685,6 +743,7 @@ pub async fn release(
         let released = settings.integer("pairing_released", 0) != 1;
         write_release(&mut db, released).await?;
         db.commit().await?;
+        app.public_cache.evict_inround_pairings();
         Ok(released)
     }
     .await;

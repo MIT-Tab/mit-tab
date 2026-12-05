@@ -68,6 +68,7 @@ def rust_server(session_key_configured=True, overrides=None):
         "AWS_SESSION_TOKEN": "",
         "AWS_MAILMANAGER_ADDRESS_LIST": "",
         "MITTAB_PUBLIC_URL": "",
+        "MITTAB_PUBLIC_CACHE_REVALIDATE_MS": "0",
         "MITTAB_SES_ENDPOINT": "",
         "SENTRY_DSN": "",
         "MYSQL_DATABASE": db["NAME"],
@@ -13066,4 +13067,49 @@ def test_protected_deletion_response_uses_static_allowlist_fallback():
     known = _protected_deletion_response(ProtectedAdminChange("Confirm the deletion first."), 400)
     assert known.status_code == 400
     assert known.content == b"Confirm the deletion first."
+
+
+@pytest.mark.django_db(transaction=True)
+def test_public_cache_handles_parallel_load_under_two_connection_pool(html_assets):
+    TabSettings.set("cur_round", 2)
+    TabSettings.set("tot_rounds", 5)
+    TabSettings.set("teams_public", 1)
+    TabSettings.set("judges_public", 1)
+    TabSettings.set("pairing_released", 1)
+    TabSettings.set("motions_enabled", 1)
+    school = School.objects.create(name="Parallel Load School")
+    gov = Team.objects.create(school=school, name="Load Gov", seed=1)
+    opp = Team.objects.create(school=school, name="Load Opp", seed=0)
+    room = Room.objects.create(name="Load Room 101", rank=Decimal("5.00"))
+    chair = Judge.objects.create(name="Load Chair", rank=Decimal("5.00"))
+    debate = Round.objects.create(
+        round_number=1, gov_team=gov, opp_team=opp, room=room, chair=chair, victor=Round.GOV,
+    )
+    debate.judges.add(chair)
+    PublicDisplaySetting.objects.update_or_create(
+        slug="team_rankings",
+        defaults={"label": "Team Rankings", "display_type": "rankings", "is_enabled": True, "max_visible": 50},
+    )
+
+    overrides = {
+        **html_assets,
+        "MITTAB_DATABASE_POOL_SIZE": "2",
+        "MITTAB_PUBLIC_CACHE_REVALIDATE_MS": "1000",
+    }
+    paths = ("/public/pairings/", "/public/teams/", "/public/judges/", "/public/team-rankings/", "/api/live-results")
+    with rust_server(overrides=overrides) as port:
+        # Cold-miss stampede + warm burst across 60 concurrent callers over a 2-connection DB pool
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            for _wave in range(2):
+                futures = [pool.submit(request, port, paths[i % len(paths)]) for i in range(60)]
+                results = [future.result(timeout=10) for future in futures]
+                for idx, (status, headers, body) in enumerate(results):
+                    path = paths[idx % len(paths)]
+                    assert status == 200, (path, status)
+                    if path == "/api/live-results":
+                        parsed = json.loads(body)
+                        assert parsed["source_url"].startswith("http://127.0.0.1:")
+                    else:
+                        assert headers["Cache-Control"] == "public, max-age=10, s-maxage=10, must-revalidate", path
+
 

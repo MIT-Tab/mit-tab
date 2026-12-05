@@ -220,6 +220,15 @@ pub async fn update(
             .await?;
         }
         db.commit().await?;
+        for page in [
+            Page::TeamRankings,
+            Page::SpeakerRankings,
+            Page::Ballots,
+            Page::Home,
+            Page::TabCards,
+        ] {
+            app.public_cache.evict(page);
+        }
         Ok::<_, sqlx::Error>(staff_roster_notice::saved(
             &app,
             &headers,

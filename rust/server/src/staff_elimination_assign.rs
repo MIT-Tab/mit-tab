@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::http::HeaderMap;
 use mittab_tabulation::{
-    judges::{self, Debate, Judge, JudgeError, OutroundGroup, OutroundPolicy, Panel, RankingMode},
+    judges::{self, Debate, Judge, JudgeError, OutroundGroup, OutroundPolicy, RankingMode},
     legacy_random::LegacyRandom,
     rooms::{Room, Tag, assign_rooms},
 };
@@ -170,7 +170,7 @@ async fn judge_assignments(
         ..Judge::default()
     })
     .collect();
-    let groups: Vec<_> = groups
+    let group_specs: Vec<(i32, usize, Vec<Debate>)> = groups
         .iter()
         .map(|(stage, debates)| {
             let key = if stage.division == 0 {
@@ -179,11 +179,16 @@ async fn judge_assignments(
                 "nov_panel_size"
             };
             let panel_size = settings.integer(key, 3).clamp(0, 25) as usize;
-            OutroundGroup {
-                division: stage.division,
-                panel_size,
-                debates,
-            }
+            let owned_debates = debates
+                .iter()
+                .map(|debate| Debate {
+                    id: debate.id,
+                    teams: debate.teams,
+                    strength: debate.strength,
+                    bubble: debate.bubble,
+                })
+                .collect();
+            (stage.division, panel_size, owned_debates)
         })
         .collect();
     let policy = OutroundPolicy {
@@ -195,34 +200,44 @@ async fn judge_assignments(
         snake: settings.integer("outs_judge_pairing_mode", 0) == 0,
         novice_chairs_first: settings.integer("outround_judge_priority", 0) == 1,
     };
-    let assignments =
-        judges::assign_outrounds(&groups, &judges, &policy).map_err(|issue| match issue {
-            JudgeError::NoEligibleOutroundJudges => {
-                Error::Assignment("Impossible to assign judges.".into())
-            }
-            JudgeError::UnfilledOutroundPanel(id) => snapshots
-                .get(&id)
-                .and_then(|round| {
-                    Some((
-                        round.num_teams?,
-                        &round.gov_team.as_ref()?.name,
-                        &round.opp_team.as_ref()?.name,
-                    ))
-                })
-                .map_or(Error::Database, |(size, gov, opp)| {
-                    Error::Assignment(
-                        format!(
-                            "Could not find a judge for: Outround {size} between {gov} and {opp}"
-                        )
-                        .replace('\'', ""),
-                    )
-                }),
-            _ => Error::Database,
-        })?;
     let ids: Vec<_> = groups
         .iter()
-        .flat_map(|group| group.debates.iter().map(|debate| debate.id))
+        .flat_map(|(_, debates)| debates.iter().map(|debate| debate.id))
         .collect();
+    let assignments = crate::staff_pairing::run_tabulation_cpu(move || {
+        let groups: Vec<_> = group_specs
+            .iter()
+            .map(|(division, panel_size, debates)| OutroundGroup {
+                division: *division,
+                panel_size: *panel_size,
+                debates,
+            })
+            .collect();
+        judges::assign_outrounds(&groups, &judges, &policy)
+    })
+    .await
+    .map_err(|()| Error::Database)?
+    .map_err(|issue| match issue {
+        JudgeError::NoEligibleOutroundJudges => {
+            Error::Assignment("Impossible to assign judges.".into())
+        }
+        JudgeError::UnfilledOutroundPanel(id) => snapshots
+            .get(&id)
+            .and_then(|round| {
+                Some((
+                    round.num_teams?,
+                    &round.gov_team.as_ref()?.name,
+                    &round.opp_team.as_ref()?.name,
+                ))
+            })
+            .map_or(Error::Database, |(size, gov, opp)| {
+                Error::Assignment(
+                    format!("Could not find a judge for: Outround {size} between {gov} and {opp}")
+                        .replace('\'', ""),
+                )
+            }),
+        _ => Error::Database,
+    })?;
     let mut remove = QueryBuilder::new("DELETE FROM tab_outround_judges WHERE outround_id IN (");
     let mut bind = remove.separated(", ");
     for &id in &ids {
@@ -231,35 +246,58 @@ async fn judge_assignments(
     remove.push(")").build().execute(&mut *db).await?;
     let mut clear = QueryBuilder::new("UPDATE tab_outround SET chair_id = NULL WHERE id IN (");
     let mut bind = clear.separated(", ");
-    for id in ids {
+    for &id in &ids {
         bind.push_bind(id);
     }
     clear.push(")").build().execute(&mut *db).await?;
-    for Panel {
-        debate,
-        chair,
-        wings,
-    } in assignments
-    {
-        sqlx::query("UPDATE tab_outround SET chair_id = ? WHERE id = ?")
-            .bind(chair)
-            .bind(debate)
-            .execute(&mut *db)
-            .await?;
-        for judge in std::iter::once(chair).chain(wings) {
-            sqlx::query("INSERT INTO tab_outround_judges (outround_id, judge_id) VALUES (?, ?)")
-                .bind(debate)
-                .bind(judge)
-                .execute(&mut *db)
-                .await?;
+    for chunk in assignments.chunks(250) {
+        let mut update =
+            QueryBuilder::<sqlx::MySql>::new("UPDATE tab_outround SET chair_id = CASE id ");
+        for panel in chunk {
+            update
+                .push("WHEN ")
+                .push_bind(panel.debate)
+                .push(" THEN ")
+                .push_bind(panel.chair)
+                .push(" ");
         }
-        sqlx::query(
+        update.push("END WHERE id IN (");
+        let mut round_ids = update.separated(", ");
+        for panel in chunk {
+            round_ids.push_bind(panel.debate);
+        }
+        update.push(")").build().execute(&mut *db).await?;
+    }
+    let memberships: Vec<(i32, i32)> = assignments
+        .iter()
+        .flat_map(|panel| {
+            std::iter::once(panel.chair)
+                .chain(panel.wings.iter().copied())
+                .map(move |judge| (panel.debate, judge))
+        })
+        .collect();
+    for chunk in memberships.chunks(500) {
+        let mut insert = QueryBuilder::<sqlx::MySql>::new(
+            "INSERT INTO tab_outround_judges (outround_id, judge_id) ",
+        );
+        insert.push_values(chunk, |mut values, &(debate, judge)| {
+            values.push_bind(debate).push_bind(judge);
+        });
+        insert.build().execute(&mut *db).await?;
+    }
+    if !assignments.is_empty() {
+        let mut audit = QueryBuilder::<sqlx::MySql>::new(
             "INSERT INTO tab_auditevent (object_id, event_type, created_at, object_repr, changes, note, content_type_id)
              SELECT r.id, 'judges_paired', UTC_TIMESTAMP(6), CONCAT('Outround ', r.num_teams, ' between ', g.name, ' and ', o.name),
                     JSON_OBJECT(), '', ct.id FROM tab_outround r JOIN tab_team g ON g.id = r.gov_team_id
               JOIN tab_team o ON o.id = r.opp_team_id JOIN django_content_type ct ON ct.app_label = 'tab' AND ct.model = 'outround'
-             WHERE r.id = ?",
-        ).bind(debate).execute(&mut *db).await?;
+             WHERE r.id IN (",
+        );
+        let mut audit_ids = audit.separated(", ");
+        for panel in &assignments {
+            audit_ids.push_bind(panel.debate);
+        }
+        audit.push(")").build().execute(&mut *db).await?;
     }
     Ok(())
 }
@@ -302,18 +340,19 @@ async fn room_assignments(
          JOIN tab_outround_judges j ON j.outround_id = r.id JOIN tab_judge_required_room_tags x ON x.judge_id = j.judge_id
          JOIN tab_roomtag t ON t.id = x.roomtag_id WHERE r.victor = 0",
     ).fetch_all(&mut *db).await? { needed.entry(id).or_default().insert((tag, priority)); }
-    let rooms: Vec<_> = available
+    if active.len() > available.len() {
+        return Err(Error::Assignment(format!(
+            "Not enough rooms. Found {} rounds and only {} rooms",
+            active.len(),
+            available.len()
+        )));
+    }
+    let active_ids: Vec<i32> = active.iter().map(|debate| debate.id).collect();
+    let requirements: Vec<Vec<Tag>> = active_ids
         .iter()
-        .map(|&(id, rank_hundredths)| Room {
-            rank_hundredths,
-            tags: room_tags.get(&id).map_or(&[], Vec::as_slice),
-        })
-        .collect();
-    let requirements: Vec<Vec<_>> = active
-        .iter()
-        .map(|debate| {
+        .map(|debate_id| {
             needed
-                .get(&debate.id)
+                .get(debate_id)
                 .into_iter()
                 .flatten()
                 .map(|&(id, priority_hundredths)| Tag {
@@ -323,21 +362,43 @@ async fn room_assignments(
                 .collect()
         })
         .collect();
-    let required = requirements.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    if active.len() > rooms.len() {
-        return Err(Error::Assignment(format!(
-            "Not enough rooms. Found {} rounds and only {} rooms",
-            active.len(),
-            rooms.len()
-        )));
-    }
-    let plan = assign_rooms(&required, &rooms, seeding).map_err(|_| Error::Database)?;
-    for (debate, room) in active.into_iter().zip(plan) {
-        sqlx::query("UPDATE tab_outround SET room_id = ? WHERE id = ?")
-            .bind(available[room].0)
-            .bind(debate.id)
-            .execute(&mut *db)
-            .await?;
+    let available_clone = available.clone();
+    let plan = crate::staff_pairing::run_tabulation_cpu(move || {
+        let rooms: Vec<_> = available_clone
+            .iter()
+            .map(|&(id, rank_hundredths)| Room {
+                rank_hundredths,
+                tags: room_tags.get(&id).map_or(&[], Vec::as_slice),
+            })
+            .collect();
+        let required: Vec<_> = requirements.iter().map(Vec::as_slice).collect();
+        assign_rooms(&required, &rooms, seeding)
+    })
+    .await
+    .map_err(|()| Error::Database)?
+    .map_err(|_| Error::Database)?;
+    let updates: Vec<(i32, i32)> = active_ids
+        .into_iter()
+        .zip(plan)
+        .map(|(debate_id, room)| (debate_id, available[room].0))
+        .collect();
+    for chunk in updates.chunks(250) {
+        let mut update =
+            QueryBuilder::<sqlx::MySql>::new("UPDATE tab_outround SET room_id = CASE id ");
+        for &(debate_id, room_id) in chunk {
+            update
+                .push("WHEN ")
+                .push_bind(debate_id)
+                .push(" THEN ")
+                .push_bind(room_id)
+                .push(" ");
+        }
+        update.push("END WHERE id IN (");
+        let mut ids = update.separated(", ");
+        for &(debate_id, _) in chunk {
+            ids.push_bind(debate_id);
+        }
+        update.push(")").build().execute(&mut *db).await?;
     }
     Ok(())
 }

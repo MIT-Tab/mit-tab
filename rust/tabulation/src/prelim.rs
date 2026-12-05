@@ -3,10 +3,10 @@ use std::collections::HashSet;
 use crate::{
     ballots::TeamId,
     legacy_random::LegacyRandom,
-    matching::{maximum_matching, Edge, MatchError},
+    matching::{Edge, MatchError, maximum_matching},
     pairing::{
-        first_round_bye_candidates, government, pairing_weight, required_bye_count, ByeCountError,
-        Government, PairingTeam, PairingWeights, PowerPairingDistance,
+        ByeCountError, Government, PairingTeam, PairingWeights, PowerPairingDistance,
+        first_round_bye_candidates, government, pairing_weight, required_bye_count,
     },
     rankings::{Ranking, Score},
 };

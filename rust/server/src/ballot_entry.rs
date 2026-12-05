@@ -868,6 +868,7 @@ async fn staff_response(
                     };
                     round_audit::record(&mut db, &before, &after, user, source).await?;
                     db.commit().await?;
+                    app.public_cache.evict_inround_pairings();
                     let (destination, message) = if rfd_only {
                         (path, "Written RFD saved.")
                     } else if panel {

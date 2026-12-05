@@ -45,7 +45,9 @@ impl Ballot {
                 return Err("Select a debater listed for each position.");
             }
             if !policy.valid(score.speaks) {
-                return Err("Speaker points must be within the configured range and use the configured increments.");
+                return Err(
+                    "Speaker points must be within the configured range and use the configured increments.",
+                );
             }
             ranks[index] = score.rank;
         }

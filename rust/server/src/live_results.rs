@@ -99,7 +99,7 @@ async fn respond(app: &App, headers: HeaderMap, include_import: bool) -> Respons
     let source = format!("{scheme}://{host}");
     if !include_import {
         let cached = public_cache::live_results(app, async |db| {
-            Ok(private(Json(payload(db, "", false).await?)))
+            Ok(private(Json(payload(db, None, false).await?)))
         })
         .await;
         if cached.status() != axum::http::StatusCode::OK {
@@ -108,18 +108,15 @@ async fn respond(app: &App, headers: HeaderMap, include_import: bool) -> Respons
         let Ok(bytes) = axum::body::to_bytes(cached.into_body(), 16 * 1024 * 1024).await else {
             return unavailable();
         };
-        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Some(body) = inject_source_url(&bytes, &source) else {
             return unavailable();
         };
-        if let Some(object) = value.as_object_mut() {
-            object.insert("source_url".into(), serde_json::Value::String(source));
-        }
-        return private(Json(value));
+        return private(([(header::CONTENT_TYPE, "application/json")], body));
     }
     let result = async {
         let mut db = app.db.begin().await?;
         crate::staff_pairing::lock_round_if_configured(&mut db).await?;
-        let value = payload(&mut db, &source, true).await?;
+        let value = payload(&mut db, Some(&source), true).await?;
         db.commit().await?;
         Ok::<_, sqlx::Error>(private(Json(value)))
     }
@@ -127,9 +124,24 @@ async fn respond(app: &App, headers: HeaderMap, include_import: bool) -> Respons
     result.unwrap_or_else(|_| unavailable())
 }
 
+fn inject_source_url(cached_json: &[u8], source: &str) -> Option<Vec<u8>> {
+    if cached_json.first() != Some(&b'{') || cached_json.last() != Some(&b'}') {
+        return None;
+    }
+    let encoded_source = serde_json::to_string(source).ok()?;
+    let mut output = Vec::with_capacity(cached_json.len() + encoded_source.len() + 16);
+    output.extend_from_slice(br#"{"source_url":"#);
+    output.extend_from_slice(encoded_source.as_bytes());
+    if cached_json.len() > 2 {
+        output.push(b',');
+    }
+    output.extend_from_slice(&cached_json[1..]);
+    Some(output)
+}
+
 async fn payload(
     db: &mut MySqlConnection,
-    source: &str,
+    source: Option<&str>,
     include_import: bool,
 ) -> Result<serde_json::Value, sqlx::Error> {
     let keys: Vec<_> = speakers::SETTINGS
@@ -197,7 +209,6 @@ async fn payload(
     let tournament_name = settings.string("tournament_name", "Tournament");
     let mut payload = json!({
         "schema_version": 1,
-        "source_url": source,
         "tournament": {
             "name": tournament_name,
             "date": held_on.to_string(),
@@ -219,6 +230,11 @@ async fn payload(
         "speaker_results": speaker_results(&ranked_speakers, &debaters),
         "generated_at": iso_timestamp(now),
     });
+    if let Some(source) = source
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("source_url".into(), json!(source));
+    }
     if include_import {
         let object = payload
             .as_object_mut()

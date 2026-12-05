@@ -526,6 +526,7 @@ pub async fn save(
     if result.is_err() || tx.commit().await.is_err() {
         return unavailable();
     }
+    app.public_cache.evict(Page::Motions);
     flash(&headers, MANAGE, Notice::Updated)
 }
 
@@ -555,6 +556,7 @@ pub async fn delete(
     {
         return unavailable();
     }
+    app.public_cache.evict(Page::Motions);
     flash(&headers, MANAGE, Notice::Deleted)
 }
 
@@ -591,6 +593,7 @@ pub async fn toggle(
     {
         return unavailable();
     }
+    app.public_cache.evict(Page::Motions);
     flash(
         &headers,
         MANAGE,
@@ -648,6 +651,7 @@ async fn bulk(app: &App, headers: HeaderMap, form: ActionForm, publish: bool) ->
     if tx.commit().await.is_err() {
         return unavailable();
     }
+    app.public_cache.evict(Page::Motions);
     flash(
         &headers,
         MANAGE,

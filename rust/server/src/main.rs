@@ -113,7 +113,7 @@ mod tournament_data;
 mod tournament_maintenance;
 mod tournament_setup;
 
-use std::{process::ExitCode, sync::Arc};
+use std::{process::ExitCode, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -132,6 +132,7 @@ struct App {
     public_cache: Arc<public_cache::PublicCache>,
     cache_public_pages: bool,
     cache_shared_public_pages: bool,
+    cache_revalidate_window: Duration,
     backups: Arc<backups::Backups>,
     django_secret: Option<Arc<str>>,
     admin_notice_key: Arc<aws_lc_rs::hmac::Key>,
@@ -192,12 +193,17 @@ async fn run() -> Result<(), &'static str> {
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| "Could not bind the MIT-Tab HTTP listener")?;
+    let cache_revalidate_ms = std::env::var("MITTAB_PUBLIC_CACHE_REVALIDATE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(1_000, |value| value.min(60_000));
     let app = router(App {
         db,
         public_cache: Arc::default(),
         cache_public_pages: std::env::var("MITTAB_DISABLE_ORIGIN_CACHE").as_deref() != Ok("1"),
         cache_shared_public_pages: std::env::var("MITTAB_SHARED_PUBLIC_CACHE").as_deref()
             != Ok("0"),
+        cache_revalidate_window: Duration::from_millis(cache_revalidate_ms),
         backups: Arc::new(config.backups),
         admin_notice_key: Arc::new(admin_html::notice_key(config.django_secret.as_deref())?),
         django_secret: config.django_secret.map(Arc::from),

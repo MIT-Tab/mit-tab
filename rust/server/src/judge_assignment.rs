@@ -5,9 +5,13 @@ use mittab_tabulation::{
     judges::{Debate, InroundPolicy, Judge, Panel, RankingMode, WingMode, assign_inround},
     rankings::Stat,
 };
-use sqlx::MySqlConnection;
+use sqlx::{MySql, MySqlConnection, QueryBuilder};
 
-use crate::{settings::Settings, staff_pairing::ChangeError, tournament_data::TournamentData};
+use crate::{
+    settings::Settings,
+    staff_pairing::{ChangeError, run_tabulation_cpu},
+    tournament_data::TournamentData,
+};
 
 pub async fn plan(
     db: &mut MySqlConnection,
@@ -136,7 +140,9 @@ pub async fn plan(
         rejudge_penalty: settings.integer("rejudge_penalty", 100),
         repeat_wing_penalty: settings.integer("repeat_wing_penalty", 10),
     };
-    assign_inround(&debates, &judges, &policy)
+    run_tabulation_cpu(move || assign_inround(&debates, &judges, &policy))
+        .await
+        .map_err(|()| ChangeError::Storage)?
         .map_err(|_| ChangeError::Conflict("Could not assign an eligible chair to every debate. Check judge availability and conflicts."))
 }
 
@@ -151,19 +157,38 @@ pub async fn save(
     ] {
         sqlx::query(query).bind(round).execute(&mut *db).await?;
     }
-    for panel in panels {
-        sqlx::query("UPDATE tab_round SET chair_id = ? WHERE id = ?")
-            .bind(panel.chair)
-            .bind(panel.debate)
-            .execute(&mut *db)
-            .await?;
-        for judge in std::iter::once(panel.chair).chain(panel.wings) {
-            sqlx::query("INSERT INTO tab_round_judges (round_id, judge_id) VALUES (?, ?)")
-                .bind(panel.debate)
-                .bind(judge)
-                .execute(&mut *db)
-                .await?;
+    for chunk in panels.chunks(250) {
+        let mut update = QueryBuilder::<MySql>::new("UPDATE tab_round SET chair_id = CASE id ");
+        for panel in chunk {
+            update
+                .push("WHEN ")
+                .push_bind(panel.debate)
+                .push(" THEN ")
+                .push_bind(panel.chair)
+                .push(" ");
         }
+        update.push("END WHERE id IN (");
+        let mut ids = update.separated(", ");
+        for panel in chunk {
+            ids.push_bind(panel.debate);
+        }
+        update.push(")").build().execute(&mut *db).await?;
+    }
+    let memberships: Vec<(i32, i32)> = panels
+        .into_iter()
+        .flat_map(|panel| {
+            std::iter::once(panel.chair)
+                .chain(panel.wings)
+                .map(move |judge| (panel.debate, judge))
+        })
+        .collect();
+    for chunk in memberships.chunks(500) {
+        let mut insert =
+            QueryBuilder::<MySql>::new("INSERT INTO tab_round_judges (round_id, judge_id) ");
+        insert.push_values(chunk, |mut values, &(debate, judge)| {
+            values.push_bind(debate).push_bind(judge);
+        });
+        insert.build().execute(&mut *db).await?;
     }
     sqlx::query(
         "INSERT INTO tab_auditevent (object_id, event_type, created_at, object_repr, changes, note, content_type_id)

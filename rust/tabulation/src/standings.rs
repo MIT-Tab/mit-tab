@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use crate::{
-    ballots::{speaker_points, Ballot, Round, RoundFilter, ScoringPolicy, TeamAttendance, TeamId},
+    ballots::{Ballot, Round, RoundFilter, ScoringPolicy, TeamAttendance, TeamId, speaker_points},
     rankings::{Ranking, Score, Stat},
-    scoring::{totals, Totals},
+    scoring::{Totals, totals},
 };
 
 #[derive(Debug)]

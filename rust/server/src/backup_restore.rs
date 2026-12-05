@@ -56,7 +56,7 @@ pub async fn restore(
         .await?;
     apply(&mut transaction, dump).await?;
     transaction.commit().await?;
-    app.public_cache.clear_bracket_data();
+    app.public_cache.evict_all();
     Ok(())
 }
 
