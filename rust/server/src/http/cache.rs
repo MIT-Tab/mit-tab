@@ -13,7 +13,7 @@ use axum::{
     response::Response,
 };
 use sqlx::{MySql, MySqlConnection, QueryBuilder};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::{
     App, auth::legacy_session::Actor, db::settings::Settings, public::publication, unavailable,
@@ -396,36 +396,36 @@ enum Lookup {
 
 enum Flight<G> {
     Leader(G),
-    Wait(Arc<Notify>),
+    Wait(watch::Receiver<bool>),
 }
 
 struct RenderFlightGuard {
     cache: Arc<PublicCache>,
     key: Key,
+    done: watch::Sender<bool>,
 }
 
 impl Drop for RenderFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.0.lock()
-            && let Some(notify) = cache.render_in_flight.remove(&self.key)
-        {
-            notify.notify_waiters();
+        if let Ok(mut cache) = self.cache.0.lock() {
+            cache.render_in_flight.remove(&self.key);
         }
+        let _ = self.done.send(true);
     }
 }
 
 struct VersionFlightGuard {
     cache: Arc<PublicCache>,
     page: Page,
+    done: watch::Sender<bool>,
 }
 
 impl Drop for VersionFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.0.lock()
-            && let Some(notify) = cache.version_in_flight.remove(&self.page)
-        {
-            notify.notify_waiters();
+        if let Ok(mut cache) = self.cache.0.lock() {
+            cache.version_in_flight.remove(&self.page);
         }
+        let _ = self.done.send(true);
     }
 }
 
@@ -439,21 +439,40 @@ struct CacheState {
     entries: HashMap<Key, Entry>,
     total_body_bytes: usize,
     brackets: HashMap<String, BracketEntry>,
+    global_epoch: u64,
     generations: HashMap<Page, u64>,
     verified_versions: HashMap<Page, (Vec<u8>, Instant)>,
-    version_in_flight: HashMap<Page, Arc<Notify>>,
-    render_in_flight: HashMap<Key, Arc<Notify>>,
+    version_in_flight: HashMap<Page, watch::Receiver<bool>>,
+    render_in_flight: HashMap<Key, watch::Receiver<bool>>,
 }
 
 impl CacheState {
-    fn generation(&self, page: Page) -> u64 {
-        self.generations.get(&page).copied().unwrap_or_default()
+    fn generation(&self, page: Page) -> (u64, u64) {
+        (
+            self.global_epoch,
+            self.generations.get(&page).copied().unwrap_or_default(),
+        )
     }
 
     fn remove_entry(&mut self, key: &Key) {
         if let Some(removed) = self.entries.remove(key) {
             self.total_body_bytes = self.total_body_bytes.saturating_sub(removed.body.len());
         }
+    }
+
+    fn evict_page_locked(&mut self, page: Page) {
+        let mut removed_bytes = 0;
+        self.entries.retain(|key, entry| {
+            if key.page == page {
+                removed_bytes += entry.body.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.total_body_bytes = self.total_body_bytes.saturating_sub(removed_bytes);
+        self.verified_versions.remove(&page);
+        *self.generations.entry(page).or_default() += 1;
     }
 }
 
@@ -463,67 +482,38 @@ pub struct PublicCache(Mutex<CacheState>);
 impl PublicCache {
     pub fn evict(&self, page: Page) {
         if let Ok(mut cache) = self.0.lock() {
-            let mut removed_bytes = 0;
-            cache.entries.retain(|key, entry| {
-                if key.page == page {
-                    removed_bytes += entry.body.len();
-                    false
-                } else {
-                    true
-                }
-            });
-            cache.total_body_bytes = cache.total_body_bytes.saturating_sub(removed_bytes);
-            cache.verified_versions.remove(&page);
-            *cache.generations.entry(page).or_default() += 1;
+            cache.evict_page_locked(page);
         }
     }
 
     pub fn evict_all(&self) {
         if let Ok(mut cache) = self.0.lock() {
-            let pages: Vec<Page> = cache
-                .entries
-                .keys()
-                .map(|key| key.page)
-                .chain(cache.verified_versions.keys().copied())
-                .chain(cache.generations.keys().copied())
-                .collect();
             cache.entries.clear();
             cache.total_body_bytes = 0;
             cache.brackets.clear();
             cache.verified_versions.clear();
-            for page in pages {
-                *cache.generations.entry(page).or_default() += 1;
-            }
+            cache.global_epoch = cache.global_epoch.saturating_add(1);
         }
     }
 
     pub fn evict_inround_pairings(&self) {
-        if let Ok(cache) = self.0.lock() {
-            let pages: Vec<Page> = cache
-                .entries
-                .keys()
-                .map(|key| key.page)
-                .filter(|page| {
-                    matches!(
-                        page,
-                        Page::Pairings(_)
-                            | Page::MissingBallots
-                            | Page::Home
-                            | Page::TabCards
-                            | Page::TeamRankings
-                            | Page::SpeakerRankings
-                            | Page::Ballots
-                            | Page::LiveResults
-                            | Page::StaffTeamRankings
-                            | Page::StaffSpeakerRankings
-                    )
-                })
-                .collect();
-            drop(cache);
-            for page in pages {
-                self.evict(page);
-            }
-            for page in [
+        fn is_inround_dependent(page: Page) -> bool {
+            matches!(
+                page,
+                Page::Pairings(_)
+                    | Page::MissingBallots
+                    | Page::Home
+                    | Page::TabCards
+                    | Page::TeamRankings
+                    | Page::SpeakerRankings
+                    | Page::Ballots
+                    | Page::LiveResults
+                    | Page::StaffTeamRankings
+                    | Page::StaffSpeakerRankings
+            )
+        }
+        if let Ok(mut cache) = self.0.lock() {
+            let mut pages: Vec<Page> = vec![
                 Page::Pairings(None),
                 Page::MissingBallots,
                 Page::Home,
@@ -532,8 +522,24 @@ impl PublicCache {
                 Page::SpeakerRankings,
                 Page::Ballots,
                 Page::LiveResults,
-            ] {
-                self.evict(page);
+                Page::StaffTeamRankings,
+                Page::StaffSpeakerRankings,
+            ];
+            for page in cache
+                .entries
+                .keys()
+                .map(|key| key.page)
+                .chain(cache.verified_versions.keys().copied())
+                .chain(cache.render_in_flight.keys().map(|key| key.page))
+                .chain(cache.version_in_flight.keys().copied())
+                .filter(|&page| is_inround_dependent(page))
+            {
+                if !pages.contains(&page) {
+                    pages.push(page);
+                }
+            }
+            for page in pages {
+                cache.evict_page_locked(page);
             }
         }
     }
@@ -592,7 +598,7 @@ impl PublicCache {
         data
     }
 
-    fn generation(&self, page: Page) -> Option<u64> {
+    fn generation(&self, page: Page) -> Option<(u64, u64)> {
         self.0.lock().ok().map(|cache| cache.generation(page))
     }
 
@@ -627,62 +633,73 @@ impl PublicCache {
         page: Page,
         now: Instant,
         revalidate_window: Duration,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, Instant)> {
         if revalidate_window.is_zero() {
             return None;
         }
         let cache = self.0.lock().ok()?;
         let (version, verified_at) = cache.verified_versions.get(&page)?;
-        (now.saturating_duration_since(*verified_at) < revalidate_window).then(|| version.clone())
+        (now.saturating_duration_since(*verified_at) < revalidate_window)
+            .then(|| (version.clone(), *verified_at))
     }
 
-    fn record_verified_version(&self, page: Page, generation: u64, version: Vec<u8>, now: Instant) {
+    fn record_verified_version(
+        &self,
+        page: Page,
+        generation: (u64, u64),
+        version: Vec<u8>,
+        verified_at: Instant,
+    ) {
         if let Ok(mut cache) = self.0.lock()
             && cache.generation(page) == generation
         {
-            cache.verified_versions.insert(page, (version, now));
+            cache.verified_versions.insert(page, (version, verified_at));
         }
     }
 
     fn begin_version_flight(self: &Arc<Self>, page: Page) -> Flight<VersionFlightGuard> {
         let Ok(mut cache) = self.0.lock() else {
+            let (done, _) = watch::channel(false);
             return Flight::Leader(VersionFlightGuard {
                 cache: self.clone(),
                 page,
+                done,
             });
         };
-        if let Some(notify) = cache.version_in_flight.get(&page) {
-            return Flight::Wait(notify.clone());
+        if let Some(rx) = cache.version_in_flight.get(&page) {
+            return Flight::Wait(rx.clone());
         }
-        cache
-            .version_in_flight
-            .insert(page, Arc::new(Notify::new()));
+        let (done, rx) = watch::channel(false);
+        cache.version_in_flight.insert(page, rx);
         Flight::Leader(VersionFlightGuard {
             cache: self.clone(),
             page,
+            done,
         })
     }
 
     fn begin_render_flight(self: &Arc<Self>, key: &Key) -> Flight<RenderFlightGuard> {
         let Ok(mut cache) = self.0.lock() else {
+            let (done, _) = watch::channel(false);
             return Flight::Leader(RenderFlightGuard {
                 cache: self.clone(),
                 key: key.clone(),
+                done,
             });
         };
-        if let Some(notify) = cache.render_in_flight.get(key) {
-            return Flight::Wait(notify.clone());
+        if let Some(rx) = cache.render_in_flight.get(key) {
+            return Flight::Wait(rx.clone());
         }
-        cache
-            .render_in_flight
-            .insert(key.clone(), Arc::new(Notify::new()));
+        let (done, rx) = watch::channel(false);
+        cache.render_in_flight.insert(key.clone(), rx);
         Flight::Leader(RenderFlightGuard {
             cache: self.clone(),
             key: key.clone(),
+            done,
         })
     }
 
-    fn get(&self, key: &Key, version: &[u8]) -> Lookup {
+    fn get(&self, key: &Key, version: &[u8], verified_at: Instant) -> Lookup {
         let Ok(mut cache) = self.0.lock() else {
             return Lookup::Miss;
         };
@@ -693,14 +710,14 @@ impl PublicCache {
         if entry.version != version || entry.stale_until <= now {
             return Lookup::Miss;
         }
-        entry.verified_at = now;
+        entry.verified_at = verified_at;
         if entry.fresh_until <= now && !entry.refreshing.swap(true, Ordering::Relaxed) {
             return Lookup::Refresh(Refresh(entry.refreshing.clone()));
         }
         Lookup::Hit(entry.response())
     }
 
-    fn insert(&self, key: Key, generation: u64, entry: Entry) {
+    fn insert(&self, key: Key, generation: (u64, u64), entry: Entry) {
         const MAX_ENTRIES: usize = 128;
         const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
         let Ok(mut cache) = self.0.lock() else {
@@ -777,17 +794,21 @@ pub async fn live_results(
         })
 }
 
-async fn load_coalesced_version(app: &App, page: Page) -> Option<Vec<u8>> {
+async fn wait_for_flight(mut rx: watch::Receiver<bool>) {
+    let _ = tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|&done| done)).await;
+}
+
+async fn load_coalesced_version(app: &App, page: Page) -> Option<(Vec<u8>, Instant)> {
     let now = Instant::now();
-    if let Some(version) =
+    if let Some(found) =
         app.public_cache
             .recent_verified_version(page, now, app.cache_revalidate_window)
     {
-        return Some(version);
+        return Some(found);
     }
     match app.public_cache.begin_version_flight(page) {
-        Flight::Wait(notify) => {
-            notify.notified().await;
+        Flight::Wait(rx) => {
+            wait_for_flight(rx).await;
             app.public_cache.recent_verified_version(
                 page,
                 Instant::now(),
@@ -799,13 +820,14 @@ async fn load_coalesced_version(app: &App, page: Page) -> Option<Vec<u8>> {
             let mut db = app.db.acquire().await.ok()?;
             match page.version(&mut db).await {
                 Ok(version) => {
+                    let verified_at = Instant::now();
                     app.public_cache.record_verified_version(
                         page,
                         generation,
                         version.clone(),
-                        Instant::now(),
+                        verified_at,
                     );
-                    Some(version)
+                    Some((version, verified_at))
                 }
                 Err(error) => {
                     eprintln!("Public cache version check failed: {error}");
@@ -851,9 +873,9 @@ async fn render_response(
             // Coalesced validation: if an entry exists, check its version with at most one DB query
             // per page across concurrent callers.
             if app.public_cache.has_entry(key)
-                && let Some(version) = load_coalesced_version(app, page).await
+                && let Some((version, verified_at)) = load_coalesced_version(app, page).await
             {
-                match app.public_cache.get(key, &version) {
+                match app.public_cache.get(key, &version, verified_at) {
                     Lookup::Hit(response) => return Ok(response),
                     Lookup::Refresh(guard) => {
                         refresh = Some(guard);
@@ -869,8 +891,8 @@ async fn render_response(
                     render_guard = Some(guard);
                     break;
                 }
-                Flight::Wait(notify) => {
-                    notify.notified().await;
+                Flight::Wait(rx) => {
+                    wait_for_flight(rx).await;
                     if waited_for_leader {
                         break;
                     }
@@ -903,7 +925,7 @@ async fn render_response(
     if refresh.is_none()
         && let (Some(key), Some(version)) = (&cache_key, &version)
     {
-        match app.public_cache.get(key, version) {
+        match app.public_cache.get(key, version, Instant::now()) {
             Lookup::Hit(response) => {
                 db.commit().await?;
                 return Ok(response);
@@ -1011,7 +1033,7 @@ mod tests {
         };
         for page in [target, kept, Page::TeamRankings] {
             for audience in [Audience::Tab, Audience::SignedIn] {
-                cache.insert(key(page, audience), 0, entry());
+                cache.insert(key(page, audience), (0, 0), entry());
             }
         }
         let in_flight_generation = cache.generation(target).unwrap();
@@ -1038,7 +1060,7 @@ mod tests {
         let now = Instant::now();
         cache.insert(
             key.clone(),
-            0,
+            (0, 0),
             Entry {
                 version: vec![1],
                 verified_at: now,
@@ -1050,27 +1072,28 @@ mod tests {
                 body: Bytes::from_static(b"published"),
             },
         );
-        assert!(matches!(cache.get(&key, &[2]), Lookup::Miss));
-        let Lookup::Refresh(refresh) = cache.get(&key, &[1]) else {
+        assert!(matches!(cache.get(&key, &[2], now), Lookup::Miss));
+        let Lookup::Refresh(refresh) = cache.get(&key, &[1], now) else {
             panic!("the first expired request should refresh the entry");
         };
-        assert!(matches!(cache.get(&key, &[1]), Lookup::Hit(_)));
+        assert!(matches!(cache.get(&key, &[1], now), Lookup::Hit(_)));
         assert!(matches!(
             cache.get(
                 &Key {
                     audience: Audience::Tab,
                     ..key.clone()
                 },
-                &[1]
+                &[1],
+                now,
             ),
             Lookup::Miss,
         ));
         drop(refresh);
-        assert!(matches!(cache.get(&key, &[1]), Lookup::Refresh(_)));
+        assert!(matches!(cache.get(&key, &[1], now), Lookup::Refresh(_)));
     }
 
-    #[tokio::test]
-    async fn single_flight_coalesces_concurrent_misses_and_wakes_followers_on_drop() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_flight_retains_completion_even_when_leader_finishes_before_follower_awaits() {
         let cache = Arc::new(PublicCache::default());
         let key = Key {
             page: Page::Pairings(None),
@@ -1080,16 +1103,51 @@ mod tests {
         let Flight::Leader(guard) = cache.begin_render_flight(&key) else {
             panic!("first caller should become render leader");
         };
-        let Flight::Wait(notify) = cache.begin_render_flight(&key) else {
+        let Flight::Wait(rx) = cache.begin_render_flight(&key) else {
             panic!("concurrent caller should wait behind active leader");
         };
-        let follower = tokio::spawn(async move {
-            notify.notified().await;
-            true
-        });
-        tokio::task::yield_now().await;
+        // Leader finishes and drops guard BEFORE follower starts awaiting.
         drop(guard);
-        assert!(follower.await.unwrap());
+        wait_for_flight(rx).await;
         assert!(matches!(cache.begin_render_flight(&key), Flight::Leader(_)));
+    }
+
+    #[test]
+    fn evict_all_and_inround_evict_invalidate_cold_in_flight_renders() {
+        let cache = Arc::new(PublicCache::default());
+        let now = Instant::now();
+        let make_entry = || Entry {
+            version: vec![1],
+            verified_at: now,
+            fresh_until: now + Duration::from_secs(60),
+            stale_until: now + Duration::from_secs(60),
+            refreshing: Arc::default(),
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"stale"),
+        };
+
+        let teams_key = Key {
+            page: Page::Teams,
+            audience: Audience::Anonymous,
+            source: None,
+        };
+        let gen_before_restore = cache.generation(Page::Teams).unwrap();
+        cache.evict_all();
+        cache.insert(teams_key.clone(), gen_before_restore, make_entry());
+        assert!(!cache.has_entry(&teams_key));
+
+        let hist_key = Key {
+            page: Page::Pairings(Some(2)),
+            audience: Audience::Anonymous,
+            source: None,
+        };
+        let Flight::Leader(_flight) = cache.begin_render_flight(&hist_key) else {
+            panic!("expected leader");
+        };
+        let gen_before_pair = cache.generation(Page::Pairings(Some(2))).unwrap();
+        cache.evict_inround_pairings();
+        cache.insert(hist_key.clone(), gen_before_pair, make_entry());
+        assert!(!cache.has_entry(&hist_key));
     }
 }

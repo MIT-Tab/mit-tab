@@ -36,7 +36,7 @@ pub async fn serve(config: Config, db: MySqlPool) -> Result<(), &'static str> {
     let cache_revalidate_ms = std::env::var("MITTAB_PUBLIC_CACHE_REVALIDATE_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .map_or(1_000, |value| value.min(60_000));
+        .map_or(1_000, |value| value.min(10_000));
     let app = router::build(App {
         db,
         public_cache: Arc::default(),

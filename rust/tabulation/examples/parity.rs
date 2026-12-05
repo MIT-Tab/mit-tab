@@ -16,11 +16,11 @@ use mittab_tabulation::{
     bracket::opening_matchups,
     calculator::{award_points, expected_records, tournament_value},
     pairing::{
-        first_round_bye_candidates, government, pairing_weight, required_bye_count, ByeCountError,
-        Government, PairingTeam, PairingWeights, PowerPairingDistance, SideHistory,
+        ByeCountError, Government, PairingTeam, PairingWeights, PowerPairingDistance, SideHistory,
+        first_round_bye_candidates, government, pairing_weight, required_bye_count,
     },
     rankings::{Ranking, Score, Stat},
-    rooms::{assign_rooms, Room, Tag},
+    rooms::{Room, Tag, assign_rooms},
     scoring::totals,
 };
 

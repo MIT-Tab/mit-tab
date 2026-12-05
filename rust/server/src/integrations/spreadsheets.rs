@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{BufReader, Cursor, Read},
     sync::LazyLock,
     time::Duration,
@@ -7,10 +7,10 @@ use std::{
 
 use excelerate::{
     model::{CellValue, Spreadsheet, Worksheet},
-    reader::{xls::read_xls_from, xlsx::read_xlsx_from_limited},
+    reader::xls::read_xls_from,
     writer::{write_xls_to, write_xlsx_to},
 };
-use quick_xml::{Reader as XmlReader, events::Event};
+use quick_xml::{Reader as XmlReader, escape::resolve_xml_entity, events::Event};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 static IMPORT_LIMIT: LazyLock<std::sync::Arc<Semaphore>> =
@@ -213,16 +213,9 @@ pub fn read(format: Format, input: &[u8]) -> Result<Rows, &'static str> {
                 })
                 .collect::<Result<_, _>>()?
         }
-        Format::Xls | Format::Xlsx => {
-            if format == Format::Xlsx {
-                preflight_xlsx(input)?;
-            }
-            let file = match format {
-                Format::Xls => read_xls_from(input),
-                Format::Xlsx => read_xlsx_from_limited(Cursor::new(input), MAX_DECODED_TEXT as u64),
-                Format::Csv => unreachable!(),
-            }
-            .map_err(|_| UNREADABLE)?;
+        Format::Xlsx => read_xlsx_streaming(input)?,
+        Format::Xls => {
+            let file = read_xls_from(input).map_err(|_| UNREADABLE)?;
             let sheet = file.sheet(0).ok_or("The spreadsheet has no sheets.")?;
             let mut cells = BTreeMap::<usize, Vec<String>>::new();
             let mut cell_count = 0;
@@ -265,13 +258,20 @@ pub fn read(format: Format, input: &[u8]) -> Result<Rows, &'static str> {
     if rows.is_empty() {
         return Err("The spreadsheet is empty.");
     }
-    if rows.len() > 100_000 || rows.iter().any(|(_, cells)| cells.len() > 256) {
-        return Err("The spreadsheet exceeds the row or column limit.");
+    if rows.len() > MAX_ROWS || rows.iter().any(|(_, cells)| cells.len() > MAX_COLUMNS) {
+        return Err(LIMIT);
     }
     Ok(rows)
 }
 
-fn preflight_xlsx(input: &[u8]) -> Result<(), &'static str> {
+/// Reads the first worksheet of an `.xlsx` workbook via a single streaming ZIP + XML pass.
+///
+/// Enforces an absolute decompressed archive cap, resolves workbook relationships directly,
+/// unescapes XML character/entity references consistently, flattens shared strings without
+/// retaining rich-text run trees, ignores formula expressions (reading cached values only),
+/// and enforces row/column/cell/text-byte budgets during streaming so malformed or adversarial
+/// workbooks cannot trigger multiplicative allocations.
+fn read_xlsx_streaming(input: &[u8]) -> Result<Rows, &'static str> {
     const MAX_ENTRIES: usize = 512;
     const MAX_SHARED_STRINGS: usize = 500_000;
     const TOO_MUCH_TEXT: &str = "The spreadsheet contains too much cell text.";
@@ -281,25 +281,20 @@ fn preflight_xlsx(input: &[u8]) -> Result<(), &'static str> {
         return Err(UNREADABLE);
     }
 
-    // Enforce an absolute decompressed budget across all entries (declared and actual bytes)
-    // before excelerate parses the workbook, preventing zip-ratio bypasses.
+    let mut entries_by_path: HashMap<String, usize> = HashMap::with_capacity(archive.len());
     let mut total_declared: u64 = 0;
-    let mut shared_strings_index = None;
-    let mut worksheet_indices = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(|_| UNREADABLE)?;
         total_declared = total_declared.saturating_add(entry.size());
         if total_declared > MAX_DECODED_TEXT as u64 {
             return Err(TOO_MUCH_TEXT);
         }
-        let normalized = entry.name().replace('\\', "/").to_ascii_lowercase();
-        if normalized == "xl/sharedstrings.xml" {
-            shared_strings_index = Some(index);
-        } else if normalized.starts_with("xl/worksheets/") && normalized.ends_with(".xml") {
-            worksheet_indices.push(index);
-        }
+        let normalized = normalize_zip_path(entry.name());
+        entries_by_path.entry(normalized).or_insert(index);
     }
 
+    // Stream-verify actual uncompressed bytes across every archive entry so lying ZIP
+    // headers cannot bypass the 32 MiB absolute expansion budget.
     let mut total_expanded: u64 = 0;
     let mut scratch = [0_u8; 8192];
     for index in 0..archive.len() {
@@ -318,147 +313,531 @@ fn preflight_xlsx(input: &[u8]) -> Result<(), &'static str> {
         }
     }
 
-    // Measure each shared string's byte length without cloning its text, then stream
-    // every worksheet to bound materialized cell count and cloned rich-text bytes.
-    let mut shared_lengths = Vec::new();
-    if let Some(index) = shared_strings_index {
-        let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
-        let mut reader = XmlReader::from_reader(BufReader::new(entry));
-        let mut buf = Vec::new();
-        let mut in_si = false;
-        let mut in_text = false;
-        let mut current_len: usize = 0;
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(event)) => match xml_local_name(event.name().as_ref()) {
-                    "si" => {
-                        in_si = true;
-                        current_len = 0;
-                    }
-                    "t" if in_si => in_text = true,
-                    _ => {}
-                },
-                Ok(Event::Empty(event)) if xml_local_name(event.name().as_ref()) == "si" => {
-                    if shared_lengths.len() >= MAX_SHARED_STRINGS {
-                        return Err(TOO_MUCH_TEXT);
-                    }
-                    shared_lengths.push(0);
-                }
-                Ok(Event::Text(text)) if in_text => {
-                    current_len = current_len.saturating_add(text.len());
-                }
-                Ok(Event::CData(text)) if in_text => {
-                    current_len = current_len.saturating_add(text.len());
-                }
-                Ok(Event::End(event)) => match xml_local_name(event.name().as_ref()) {
-                    "t" => in_text = false,
-                    "si" if in_si => {
-                        if shared_lengths.len() >= MAX_SHARED_STRINGS {
-                            return Err(TOO_MUCH_TEXT);
-                        }
-                        shared_lengths.push(current_len);
-                        in_si = false;
-                        in_text = false;
-                    }
-                    _ => {}
-                },
-                Ok(Event::Eof) => break,
-                Err(_) => return Err(UNREADABLE),
-                _ => {}
+    // 1. Resolve workbook path from _rels/.rels (defaulting to xl/workbook.xml).
+    let workbook_path = entries_by_path
+        .get("_rels/.rels")
+        .copied()
+        .and_then(|idx| {
+            let rels = parse_relationships(&mut archive, idx).ok()?;
+            rels.into_values()
+                .find(|(rel_type, _)| rel_type.ends_with("/officedocument"))
+                .map(|(_, target)| resolve_ooxml_target("", &target))
+        })
+        .unwrap_or_else(|| "xl/workbook.xml".to_string());
+    let workbook_index = *entries_by_path.get(&workbook_path).ok_or(UNREADABLE)?;
+
+    // 2. Parse workbook.xml to find the first sheet's r:id.
+    let first_sheet_rid = parse_first_sheet_rid(&mut archive, workbook_index)?
+        .ok_or("The spreadsheet has no sheets.")?;
+
+    // 3. Parse workbook relationships to locate the exact first sheet & sharedStrings paths.
+    let (wb_dir, wb_rels_path) = workbook_rels_paths(&workbook_path);
+    let wb_rels = entries_by_path
+        .get(&wb_rels_path)
+        .copied()
+        .map(|idx| parse_relationships(&mut archive, idx))
+        .transpose()?
+        .unwrap_or_default();
+
+    let first_sheet_path = wb_rels
+        .get(&first_sheet_rid)
+        .map(|(_, target)| resolve_ooxml_target(&wb_dir, target))
+        .ok_or(UNREADABLE)?;
+    let first_sheet_index = *entries_by_path.get(&first_sheet_path).ok_or(UNREADABLE)?;
+
+    let shared_strings_path = wb_rels
+        .values()
+        .find(|(rel_type, _)| rel_type.ends_with("/sharedstrings"))
+        .map(|(_, target)| resolve_ooxml_target(&wb_dir, target))
+        .unwrap_or_else(|| resolve_ooxml_target(&wb_dir, "sharedStrings.xml"));
+
+    // 4. Parse sharedStrings.xml (if present), flattening rich-text runs into plain Strings.
+    let shared_strings = if let Some(&idx) = entries_by_path.get(&shared_strings_path) {
+        parse_shared_strings(&mut archive, idx, MAX_SHARED_STRINGS, TOO_MUCH_TEXT)?
+    } else {
+        Vec::new()
+    };
+
+    // 5. Stream the first worksheet, enforcing cell and materialized-text limits live.
+    parse_worksheet(
+        &mut archive,
+        first_sheet_index,
+        &shared_strings,
+        TOO_MUCH_TEXT,
+    )
+}
+
+fn normalize_zip_path(raw: &str) -> String {
+    let cleaned = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in cleaned.trim_start_matches('/').split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
             }
-            buf.clear();
+            other => parts.push(other),
         }
     }
+    parts.join("/").to_ascii_lowercase()
+}
 
-    let mut total_cells: usize = 0;
-    let mut total_materialized: usize = 0;
-    for index in worksheet_indices {
-        let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
-        let mut reader = XmlReader::from_reader(BufReader::new(entry));
-        let mut buf = Vec::new();
-        let mut cell_is_shared = false;
-        let mut in_value = false;
-        let mut in_inline_text = false;
-        let mut shared_ref_text = String::new();
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(event)) => match xml_local_name(event.name().as_ref()) {
-                    "c" => {
-                        total_cells = total_cells.saturating_add(1);
-                        if total_cells > MAX_CELLS {
-                            return Err(LIMIT);
-                        }
-                        cell_is_shared = cell_type_is_shared(&event);
-                        shared_ref_text.clear();
-                    }
-                    "v" if cell_is_shared => {
-                        in_value = true;
-                        shared_ref_text.clear();
-                    }
-                    "t" => in_inline_text = true,
-                    _ => {}
-                },
-                Ok(Event::Empty(event)) if xml_local_name(event.name().as_ref()) == "c" => {
-                    total_cells = total_cells.saturating_add(1);
-                    if total_cells > MAX_CELLS {
-                        return Err(LIMIT);
-                    }
-                }
-                Ok(Event::Text(text)) => {
-                    if in_value && cell_is_shared {
-                        shared_ref_text.push_str(text.as_ref());
-                    } else if in_inline_text {
-                        total_materialized = total_materialized.saturating_add(text.len());
-                        if total_materialized > MAX_DECODED_TEXT {
-                            return Err(TOO_MUCH_TEXT);
-                        }
-                    }
-                }
-                Ok(Event::CData(text)) if in_inline_text => {
-                    total_materialized = total_materialized.saturating_add(text.len());
-                    if total_materialized > MAX_DECODED_TEXT {
-                        return Err(TOO_MUCH_TEXT);
-                    }
-                }
-                Ok(Event::End(event)) => match xml_local_name(event.name().as_ref()) {
-                    "v" => {
-                        if in_value && cell_is_shared {
-                            if let Ok(shared_idx) = shared_ref_text.trim().parse::<usize>()
-                                && let Some(&byte_len) = shared_lengths.get(shared_idx)
-                            {
-                                total_materialized = total_materialized.saturating_add(byte_len);
-                                if total_materialized > MAX_DECODED_TEXT {
-                                    return Err(TOO_MUCH_TEXT);
-                                }
-                            }
-                            in_value = false;
-                        }
-                    }
-                    "t" => in_inline_text = false,
-                    "c" => {
-                        cell_is_shared = false;
-                        in_value = false;
-                    }
-                    _ => {}
-                },
-                Ok(Event::Eof) => break,
-                Err(_) => return Err(UNREADABLE),
-                _ => {}
-            }
-            buf.clear();
-        }
+fn workbook_rels_paths(workbook_path: &str) -> (String, String) {
+    match workbook_path.rsplit_once('/') {
+        Some((dir, file)) => (dir.to_string(), format!("{dir}/_rels/{file}.rels")),
+        None => (String::new(), format!("_rels/{workbook_path}.rels")),
+    }
+}
+
+fn resolve_ooxml_target(base_dir: &str, target: &str) -> String {
+    let normalized = target.replace('\\', "/");
+    if normalized.starts_with('/') || base_dir.is_empty() {
+        normalize_zip_path(&normalized)
+    } else {
+        normalize_zip_path(&format!("{base_dir}/{normalized}"))
+    }
+}
+
+fn append_xml_ref(
+    out: &mut String,
+    event: &quick_xml::events::BytesRef<'_>,
+) -> Result<(), &'static str> {
+    if let Some(ch) = event.resolve_char_ref().map_err(|_| UNREADABLE)? {
+        out.push(ch);
+    } else if let Some(resolved) = resolve_xml_entity(event.as_ref()) {
+        out.push_str(resolved);
     }
     Ok(())
 }
 
-fn xml_local_name(raw: &str) -> &str {
-    raw.rsplit(':').next().unwrap_or(raw)
+fn parse_relationships(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+) -> Result<HashMap<String, (String, String)>, &'static str> {
+    let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
+    let mut reader = XmlReader::from_reader(BufReader::new(entry));
+    let mut buf = Vec::new();
+    let mut rels = HashMap::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event) | Event::Empty(event))
+                if xml_local_name(event.name().as_ref()) == "Relationship" =>
+            {
+                let mut id = None;
+                let mut rel_type = String::new();
+                let mut target = None;
+                let mut external = false;
+                for attribute in event.attributes() {
+                    let attribute = attribute.map_err(|_| UNREADABLE)?;
+                    let value = attribute
+                        .normalized_value(quick_xml::XmlVersion::default())
+                        .map_err(|_| UNREADABLE)?;
+                    match xml_local_name(attribute.key.as_ref()) {
+                        "Id" => id = Some(value.into_owned()),
+                        "Type" => rel_type = value.to_ascii_lowercase(),
+                        "Target" => target = Some(value.into_owned()),
+                        "TargetMode" if value.eq_ignore_ascii_case("External") => external = true,
+                        _ => {}
+                    }
+                }
+                if !external && let (Some(id), Some(target)) = (id, target) {
+                    rels.insert(id, (rel_type, target));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return Err(UNREADABLE),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(rels)
 }
 
-fn cell_type_is_shared(event: &quick_xml::events::BytesStart<'_>) -> bool {
-    event.attributes().flatten().any(|attribute| {
-        xml_local_name(attribute.key.as_ref()) == "t" && attribute.value.as_ref() == "s"
-    })
+fn parse_first_sheet_rid(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+) -> Result<Option<String>, &'static str> {
+    let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
+    let mut reader = XmlReader::from_reader(BufReader::new(entry));
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event) | Event::Empty(event))
+                if xml_local_name(event.name().as_ref()) == "sheet" =>
+            {
+                for attribute in event.attributes() {
+                    let attribute = attribute.map_err(|_| UNREADABLE)?;
+                    if xml_local_name(attribute.key.as_ref()) == "id" {
+                        let value = attribute
+                            .normalized_value(quick_xml::XmlVersion::default())
+                            .map_err(|_| UNREADABLE)?;
+                        return Ok(Some(value.into_owned()));
+                    }
+                }
+                return Err(UNREADABLE);
+            }
+            Ok(Event::Eof) => return Ok(None),
+            Err(_) => return Err(UNREADABLE),
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+fn parse_shared_strings(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+    max_strings: usize,
+    too_much_text: &'static str,
+) -> Result<Vec<String>, &'static str> {
+    let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
+    let mut reader = XmlReader::from_reader(BufReader::new(entry));
+    let mut buf = Vec::new();
+    let mut strings = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut in_si = false;
+    let mut in_text = false;
+    let mut phonetic_depth: usize = 0;
+    let mut current = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event)) => match xml_local_name(event.name().as_ref()) {
+                "si" => {
+                    in_si = true;
+                    in_text = false;
+                    phonetic_depth = 0;
+                    current.clear();
+                }
+                "rPh" if in_si => phonetic_depth += 1,
+                "t" if in_si && phonetic_depth == 0 => in_text = true,
+                _ => {}
+            },
+            Ok(Event::Empty(event)) if xml_local_name(event.name().as_ref()) == "si" => {
+                if strings.len() >= max_strings {
+                    return Err(too_much_text);
+                }
+                strings.push(String::new());
+            }
+            Ok(Event::Text(text)) if in_text => {
+                let fragment = text.as_ref();
+                total_bytes = total_bytes.saturating_add(fragment.len());
+                if total_bytes > MAX_DECODED_TEXT {
+                    return Err(too_much_text);
+                }
+                current.push_str(fragment);
+            }
+            Ok(Event::CData(text)) if in_text => {
+                let fragment = text.as_ref();
+                total_bytes = total_bytes.saturating_add(fragment.len());
+                if total_bytes > MAX_DECODED_TEXT {
+                    return Err(too_much_text);
+                }
+                current.push_str(fragment);
+            }
+            Ok(Event::GeneralRef(reference)) if in_text => {
+                let before = current.len();
+                append_xml_ref(&mut current, &reference)?;
+                total_bytes = total_bytes.saturating_add(current.len().saturating_sub(before));
+                if total_bytes > MAX_DECODED_TEXT {
+                    return Err(too_much_text);
+                }
+            }
+            Ok(Event::End(event)) => match xml_local_name(event.name().as_ref()) {
+                "t" => in_text = false,
+                "rPh" => phonetic_depth = phonetic_depth.saturating_sub(1),
+                "si" if in_si => {
+                    if strings.len() >= max_strings {
+                        return Err(too_much_text);
+                    }
+                    strings.push(std::mem::take(&mut current));
+                    in_si = false;
+                    in_text = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(_) => return Err(UNREADABLE),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(strings)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Number,
+    SharedString,
+    InlineString,
+    FormulaString,
+    Bool,
+    Error,
+}
+
+fn parse_cell_ref(reference: &str) -> Option<(Option<usize>, usize)> {
+    let mut col: usize = 0;
+    let mut split = 0;
+    for (idx, byte) in reference.bytes().enumerate() {
+        if byte.is_ascii_alphabetic() {
+            let digit = usize::from(byte.to_ascii_uppercase() - b'A') + 1;
+            col = col.checked_mul(26)?.checked_add(digit)?;
+            split = idx + 1;
+        } else {
+            break;
+        }
+    }
+    if col == 0 {
+        return None;
+    }
+    let row_part = &reference[split..];
+    let row = if row_part.is_empty() {
+        None
+    } else {
+        Some(row_part.parse::<usize>().ok()?)
+    };
+    Some((row, col - 1))
+}
+
+fn parse_worksheet(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+    shared_strings: &[String],
+    too_much_text: &'static str,
+) -> Result<Rows, &'static str> {
+    let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
+    let mut reader = XmlReader::from_reader(BufReader::new(entry));
+    let mut buf = Vec::new();
+    let mut cells = BTreeMap::<usize, Vec<String>>::new();
+    let mut cell_count: usize = 0;
+    let mut text_bytes: usize = 0;
+
+    let mut current_row: usize = 0;
+    let mut next_col: usize = 0;
+    let mut in_cell = false;
+    let mut cell_row: usize = 0;
+    let mut cell_col: usize = 0;
+    let mut cell_kind = CellKind::Number;
+    let mut in_value = false;
+    let mut in_inline = false;
+    let mut in_inline_text = false;
+    let mut phonetic_depth: usize = 0;
+    let mut raw_value = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event)) => match xml_local_name(event.name().as_ref()) {
+                "row" => {
+                    let mut explicit_row = None;
+                    for attribute in event.attributes() {
+                        let attribute = attribute.map_err(|_| UNREADABLE)?;
+                        if xml_local_name(attribute.key.as_ref()) == "r" {
+                            let val = attribute
+                                .normalized_value(quick_xml::XmlVersion::default())
+                                .map_err(|_| UNREADABLE)?;
+                            explicit_row = val.trim().parse::<usize>().ok();
+                        }
+                    }
+                    current_row = explicit_row.unwrap_or_else(|| current_row.saturating_add(1));
+                    next_col = 0;
+                }
+                "c" => {
+                    in_cell = true;
+                    cell_kind = CellKind::Number;
+                    in_value = false;
+                    in_inline = false;
+                    in_inline_text = false;
+                    phonetic_depth = 0;
+                    raw_value.clear();
+                    let mut explicit_ref = None;
+                    for attribute in event.attributes() {
+                        let attribute = attribute.map_err(|_| UNREADABLE)?;
+                        let val = attribute
+                            .normalized_value(quick_xml::XmlVersion::default())
+                            .map_err(|_| UNREADABLE)?;
+                        match xml_local_name(attribute.key.as_ref()) {
+                            "r" => explicit_ref = parse_cell_ref(val.trim()),
+                            "t" => {
+                                cell_kind = match val.as_ref() {
+                                    "s" => CellKind::SharedString,
+                                    "inlineStr" => CellKind::InlineString,
+                                    "str" => CellKind::FormulaString,
+                                    "b" => CellKind::Bool,
+                                    "e" => CellKind::Error,
+                                    _ => CellKind::Number,
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                    match explicit_ref {
+                        Some((Some(row), col)) => {
+                            cell_row = row;
+                            cell_col = col;
+                        }
+                        Some((None, col)) => {
+                            cell_row = current_row.max(1);
+                            cell_col = col;
+                        }
+                        None => {
+                            cell_row = current_row.max(1);
+                            cell_col = next_col;
+                        }
+                    }
+                    next_col = cell_col.saturating_add(1);
+                }
+                "v" if in_cell && !in_inline => {
+                    in_value = true;
+                    raw_value.clear();
+                }
+                "is" if in_cell => {
+                    in_inline = true;
+                    phonetic_depth = 0;
+                    raw_value.clear();
+                }
+                "rPh" if in_inline => phonetic_depth += 1,
+                "t" if in_inline && phonetic_depth == 0 => in_inline_text = true,
+                _ => {}
+            },
+            Ok(Event::Empty(event)) => match xml_local_name(event.name().as_ref()) {
+                "row" => {
+                    let mut explicit_row = None;
+                    for attribute in event.attributes() {
+                        let attribute = attribute.map_err(|_| UNREADABLE)?;
+                        if xml_local_name(attribute.key.as_ref()) == "r" {
+                            let val = attribute
+                                .normalized_value(quick_xml::XmlVersion::default())
+                                .map_err(|_| UNREADABLE)?;
+                            explicit_row = val.trim().parse::<usize>().ok();
+                        }
+                    }
+                    current_row = explicit_row.unwrap_or_else(|| current_row.saturating_add(1));
+                    next_col = 0;
+                }
+                "c" => {
+                    let mut explicit_col = None;
+                    for attribute in event.attributes() {
+                        let attribute = attribute.map_err(|_| UNREADABLE)?;
+                        if xml_local_name(attribute.key.as_ref()) == "r" {
+                            let val = attribute
+                                .normalized_value(quick_xml::XmlVersion::default())
+                                .map_err(|_| UNREADABLE)?;
+                            explicit_col = parse_cell_ref(val.trim()).map(|(_, col)| col);
+                        }
+                    }
+                    next_col = explicit_col.unwrap_or(next_col).saturating_add(1);
+                }
+                _ => {}
+            },
+            Ok(Event::Text(text)) if in_value || in_inline_text => {
+                let fragment = text.as_ref();
+                if raw_value.len().saturating_add(fragment.len()) > MAX_DECODED_TEXT {
+                    return Err(too_much_text);
+                }
+                raw_value.push_str(fragment);
+            }
+            Ok(Event::CData(text)) if in_value || in_inline_text => {
+                let fragment = text.as_ref();
+                if raw_value.len().saturating_add(fragment.len()) > MAX_DECODED_TEXT {
+                    return Err(too_much_text);
+                }
+                raw_value.push_str(fragment);
+            }
+            Ok(Event::GeneralRef(reference)) if in_value || in_inline_text => {
+                append_xml_ref(&mut raw_value, &reference)?;
+                if raw_value.len() > MAX_DECODED_TEXT {
+                    return Err(too_much_text);
+                }
+            }
+            Ok(Event::End(event)) => match xml_local_name(event.name().as_ref()) {
+                "v" => in_value = false,
+                "t" => in_inline_text = false,
+                "rPh" => phonetic_depth = phonetic_depth.saturating_sub(1),
+                "is" => in_inline = false,
+                "c" if in_cell => {
+                    in_cell = false;
+                    in_value = false;
+                    in_inline = false;
+                    in_inline_text = false;
+                    let resolved: Option<&str> = match cell_kind {
+                        CellKind::SharedString => {
+                            let trimmed = raw_value.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                let shared_idx =
+                                    trimmed.parse::<usize>().map_err(|_| UNREADABLE)?;
+                                Some(shared_strings.get(shared_idx).ok_or(UNREADABLE)?.as_str())
+                            }
+                        }
+                        CellKind::InlineString | CellKind::FormulaString => {
+                            Some(raw_value.as_str())
+                        }
+                        CellKind::Bool => {
+                            let trimmed = raw_value.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                                Some("True")
+                            } else {
+                                Some("False")
+                            }
+                        }
+                        CellKind::Error => None,
+                        CellKind::Number => {
+                            let trimmed = raw_value.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed)
+                            }
+                        }
+                    };
+                    if let Some(raw_text) = resolved {
+                        let formatted_number;
+                        let value = if cell_kind == CellKind::Number
+                            && let Ok(number) = raw_text.parse::<f64>()
+                            && number.is_finite()
+                        {
+                            formatted_number = number.to_string();
+                            formatted_number.as_str()
+                        } else {
+                            raw_text
+                        };
+                        text_bytes = text_bytes.saturating_add(value.len());
+                        if text_bytes > MAX_DECODED_TEXT {
+                            return Err(too_much_text);
+                        }
+                        let trimmed = value.trim();
+                        if !trimmed.is_empty() {
+                            if cell_col >= MAX_COLUMNS || cell_row == 0 || cell_row > MAX_ROWS {
+                                return Err(LIMIT);
+                            }
+                            let entry = cells.entry(cell_row).or_default();
+                            if entry.len() <= cell_col {
+                                cell_count = cell_count.saturating_add(cell_col + 1 - entry.len());
+                                if cell_count > MAX_CELLS {
+                                    return Err(LIMIT);
+                                }
+                                entry.resize(cell_col + 1, String::new());
+                            }
+                            entry[cell_col] = trimmed.to_owned();
+                        }
+                    }
+                    raw_value.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(_) => return Err(UNREADABLE),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(cells.into_iter().collect())
+}
+
+fn xml_local_name(raw: &str) -> &str {
+    raw.rsplit(':').next().unwrap_or(raw)
 }
 
 fn source_text_bytes(value: &CellValue) -> usize {
@@ -601,8 +980,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn xlsx_preflight_rejects_repeated_rich_text_shared_string_bomb() {
+    fn build_custom_xlsx(
+        sheet_path: &str,
+        shared_path: &str,
+        shared_xml: &str,
+        sheet_xml: &str,
+    ) -> Vec<u8> {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
 
@@ -613,33 +996,64 @@ mod tests {
             zip.start_file("[Content_Types].xml", options).unwrap();
             zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#).unwrap();
 
-            // One 64 KiB rich-text shared string referenced 600 times -> ~38.4 MiB materialized
-            // while the entire compressed XLSX is only a few kilobytes.
-            let big_run = "A".repeat(64 * 1024);
-            let shared_strings = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="600" uniqueCount="1"><si><r><t>{big_run}</t></r></si></sst>"#
-            );
-            zip.start_file("xl/sharedStrings.xml", options).unwrap();
-            zip.write_all(shared_strings.as_bytes()).unwrap();
+            zip.start_file("xl/workbook.xml", options).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
 
-            let mut sheet = String::from(
-                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+            let sheet_target = sheet_path.strip_prefix("xl/").unwrap_or(sheet_path);
+            let shared_target = shared_path.strip_prefix("xl/").unwrap_or(shared_path);
+            let rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{sheet_target}"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="{shared_target}"/></Relationships>"#
             );
-            for row in 1..=600 {
-                sheet.push_str(&format!(
-                    r#"<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>"#
-                ));
-            }
-            sheet.push_str("</sheetData></worksheet>");
-            zip.start_file("xl/worksheets/sheet1.xml", options).unwrap();
-            zip.write_all(sheet.as_bytes()).unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", options)
+                .unwrap();
+            zip.write_all(rels.as_bytes()).unwrap();
+
+            zip.start_file(shared_path, options).unwrap();
+            zip.write_all(shared_xml.as_bytes()).unwrap();
+
+            zip.start_file(sheet_path, options).unwrap();
+            zip.write_all(sheet_xml.as_bytes()).unwrap();
             zip.finish().unwrap();
         }
-        let payload = buffer.into_inner();
+        buffer.into_inner()
+    }
+
+    #[test]
+    fn xlsx_streaming_reader_blocks_rich_text_char_ref_and_remapped_bombs() {
+        let big_run = "A".repeat(64 * 1024);
+        let shared_strings = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="600" uniqueCount="1"><si><r><t>{big_run}</t></r></si></sst>"#
+        );
+        let mut sheet = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        for row in 1..=600 {
+            // Exercises numeric char-ref encoding on both attribute t="&#115;" and <v>&#48;</v>
+            sheet.push_str(&format!(
+                r#"<row r="{row}"><c r="A{row}" t="&#115;"><v>&#48;</v></c></row>"#
+            ));
+        }
+        sheet.push_str("</sheetData></worksheet>");
+
+        // Remapped non-standard worksheet + sharedStrings paths via workbook.xml.rels
+        let payload = build_custom_xlsx("xl/data.xml", "xl/strings.xml", &shared_strings, &sheet);
         assert!(payload.len() < 32 * 1024);
         assert_eq!(
             read(Format::Xlsx, &payload),
             Err("The spreadsheet contains too much cell text.")
+        );
+
+        // Empty rich-text runs + large shared formula are flattened/ignored without memory blowup
+        let empty_runs = "<r><t/></r>".repeat(2_000);
+        let safe_shared = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si>{empty_runs}<r><t>OK &amp; &#65;</t></r></si></sst>"#
+        );
+        let safe_sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="&#115;"><v>&#48;</v></c><c r="B1" t="str"><f t="shared" si="0">="ignored"</f><v>cached</v></c></row></sheetData></worksheet>"#;
+        let safe_payload =
+            build_custom_xlsx("xl/data.xml", "xl/strings.xml", &safe_shared, safe_sheet);
+        assert_eq!(
+            read(Format::Xlsx, &safe_payload).unwrap(),
+            vec![(1, vec!["OK & A".to_string(), "cached".to_string()])]
         );
     }
 }

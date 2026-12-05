@@ -553,6 +553,7 @@ async fn current_response(
             save_reason(&mut db, *id, rfd).await?;
         }
         db.commit().await?;
+        app.public_cache.evict_inround_pairings();
         Ok(access::found(target(code, "submitted/")))
     }
     .await;
@@ -921,6 +922,7 @@ async fn frozen(
             }
             save_reason(&mut db, ballot.id, &form["rfd"]).await?;
             db.commit().await?;
+            app.public_cache.evict_inround_pairings();
             return Ok(staff_roster_notice::portal_redirect(
                 app,
                 headers,

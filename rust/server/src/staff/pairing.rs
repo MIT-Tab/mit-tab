@@ -29,13 +29,17 @@ where
         .clone()
         .acquire_owned()
         .await
-        .map_err(|_| ())?;
+        .map_err(|error| {
+            crate::http::support::log_internal_error("tabulation_cpu_permit", &error);
+        })?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()
     })
     .await
-    .map_err(|_| ())
+    .map_err(|error| {
+        crate::http::support::log_internal_error("tabulation_cpu_join", &error);
+    })
 }
 
 use crate::{

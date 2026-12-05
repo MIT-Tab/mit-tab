@@ -5,46 +5,7 @@ use mittab_tabulation::ballots::Outcome;
 /// Canonical `tab_tabsettings.key` identifiers.
 pub mod setting_key {
     pub const CUR_ROUND: &str = "cur_round";
-    pub const TOT_ROUNDS: &str = "tot_rounds";
     pub const PAIRING_RELEASED: &str = "pairing_released";
-}
-
-/// Tournament division (`type_of_round` / `type_of_team` in MySQL).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(i32)]
-#[allow(dead_code)]
-pub enum Division {
-    Varsity = 0,
-    Novice = 1,
-}
-
-#[allow(dead_code)]
-impl Division {
-    pub const fn from_db(raw: i32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Varsity),
-            1 => Some(Self::Novice),
-            _ => None,
-        }
-    }
-
-    pub const fn as_i32(self) -> i32 {
-        self as i32
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Varsity => "Varsity",
-            Self::Novice => "Novice",
-        }
-    }
-
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Varsity => "varsity",
-            Self::Novice => "novice",
-        }
-    }
 }
 
 /// Debate decision stored in `tab_round.victor` and `tab_outround.victor`.
@@ -93,10 +54,14 @@ impl Victor {
         matches!(self, Self::Opp | Self::OppForfeit)
     }
 
+    /// True when the government side receives a forfeit-type win (including `AllWin`,
+    /// matching MIT-Tab's average-score / forfeit win accounting).
     pub const fn gov_forfeit_win(self) -> bool {
         matches!(self, Self::GovForfeit | Self::AllWin)
     }
 
+    /// True when the opposition side receives a forfeit-type win (including `AllWin`,
+    /// matching MIT-Tab's average-score / forfeit win accounting).
     pub const fn opp_forfeit_win(self) -> bool {
         matches!(self, Self::OppForfeit | Self::AllWin)
     }
@@ -132,16 +97,5 @@ mod tests {
         assert!(Victor::from_db(6).gov_forfeit_win());
         assert!(Victor::from_db(4).opp_forfeit_win());
         assert!(Victor::from_db(6).opp_forfeit_win());
-    }
-
-    #[test]
-    fn division_maps_varsity_and_novice() {
-        assert_eq!(Division::from_db(0), Some(Division::Varsity));
-        assert_eq!(Division::from_db(1), Some(Division::Novice));
-        assert_eq!(Division::from_db(2), None);
-        assert_eq!(Division::Varsity.as_i32(), 0);
-        assert_eq!(Division::Novice.as_i32(), 1);
-        assert_eq!(Division::Varsity.label(), "Varsity");
-        assert_eq!(Division::Novice.slug(), "novice");
     }
 }

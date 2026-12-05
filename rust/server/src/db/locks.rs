@@ -1,9 +1,8 @@
-//! Centralized MySQL advisory and row-level locking helpers.
+//! Centralized MySQL row-level locking helpers for tournament settings.
 //!
-//! Canonical lock acquisition order across the server (always acquire in this order
-//! to prevent deadlocks across concurrent staff, board, and maintenance transactions):
-//! 1. `tab_tabsettings` rows ordered by `id` (e.g., `cur_round`, `tot_rounds`, `pairing_released`)
-//! 2. Entity / attendance / ballot rows ordered by primary key `id`
+//! Serializing tournament state transitions through `tab_tabsettings` rows
+//! (`cur_round`, `tot_rounds`, `pairing_released`) prevents concurrent pairing,
+//! ballot, check-in, restore, and board actions from interleaving inconsistently.
 
 use sqlx::MySqlConnection;
 
@@ -33,12 +32,12 @@ pub async fn lock_setting(db: &mut MySqlConnection, key: &str) -> Result<Option<
     .await
 }
 
-/// Locks both `tot_rounds` and `cur_round` rows in canonical primary-key order (`ORDER BY id`).
+/// Locks both `tot_rounds` and `cur_round` rows in primary-key order (`ORDER BY id`).
 pub async fn lock_tournament_gate(db: &mut MySqlConnection) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT id FROM tab_tabsettings WHERE `key` IN (?, ?) ORDER BY id FOR UPDATE")
-        .bind(setting_key::TOT_ROUNDS)
-        .bind(setting_key::CUR_ROUND)
-        .fetch_all(db)
-        .await?;
+    sqlx::query(
+        "SELECT id FROM tab_tabsettings WHERE `key` IN ('tot_rounds','cur_round') ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(db)
+    .await?;
     Ok(())
 }

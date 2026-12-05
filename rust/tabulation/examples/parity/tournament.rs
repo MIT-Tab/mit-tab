@@ -2,10 +2,10 @@ use std::str::SplitWhitespace;
 
 use mittab_tabulation::{
     ballots::{Ballot, Outcome, Round, RoundFilter, ScoringPolicy, TeamAttendance},
-    standings::{speaker_standings, team_standings, Speaker, Team},
+    standings::{Speaker, Team, speaker_standings, team_standings},
 };
 
-use super::{joined, read, STATS};
+use super::{STATS, joined, read};
 
 fn read_optional(fields: &mut SplitWhitespace<'_>) -> Option<i32> {
     let field = fields.next().unwrap();

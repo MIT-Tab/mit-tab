@@ -483,6 +483,7 @@ pub async fn save(
         }
         crate::staff::roster_log::enabled(&mut db).await?;
         db.commit().await?;
+        app.public_cache.evict_all();
         Ok::<_, sqlx::Error>(access::found(PATH))
     }
     .await;

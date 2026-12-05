@@ -13087,9 +13087,16 @@ def test_public_cache_handles_parallel_load_under_two_connection_pool(html_asset
     )
     debate.judges.add(chair)
     PublicDisplaySetting.objects.update_or_create(
-        slug="team_rankings",
-        defaults={"label": "Team Rankings", "display_type": "rankings", "is_enabled": True, "max_visible": 50},
+        slug="team",
+        defaults={
+            "label": "Team Rankings",
+            "display_type": "rankings",
+            "is_enabled": True,
+            "max_visible": 50,
+            "round_number": 1,
+        },
     )
+    tab = legacy_tab_session("parallel-load-tab")
 
     overrides = {
         **html_assets,
@@ -13111,5 +13118,21 @@ def test_public_cache_handles_parallel_load_under_two_connection_pool(html_asset
                         assert parsed["source_url"].startswith("http://127.0.0.1:")
                     else:
                         assert headers["Cache-Control"] == "public, max-age=10, s-maxage=10, must-revalidate", path
+
+        # Same-process staff release toggle immediately evicts /public/pairings/ even within the 1s window
+        status, headers, _ = request(port, "/pairings/status/", cookie=tab)
+        assert status == 200
+        csrf = load_cookies(headers)["csrftoken"].value
+        toggled = request(
+            port,
+            "/pairings/release/",
+            method="POST",
+            extra_headers={"Cookie": f"sessionid={tab}; csrftoken={csrf}"},
+            form={"csrfmiddlewaretoken": csrf, "round": "1"},
+        )
+        assert toggled[0] == 200
+        assert json.loads(toggled[2]) == {"success": True, "pairing_released": False}
+        after = request(port, "/public/pairings/")
+        assert after[0] == 200 and b"Load Gov" not in after[2]
 
 

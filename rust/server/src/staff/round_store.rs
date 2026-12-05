@@ -217,6 +217,7 @@ pub async fn adjust(
         }
     }
     tx.commit().await?;
+    app.public_cache.evict_inround_pairings();
     Ok(result)
 }
 

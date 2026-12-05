@@ -1,6 +1,6 @@
 use std::str::SplitWhitespace;
 
-use mittab_tabulation::matching::{maximum_matching, Edge};
+use mittab_tabulation::matching::{Edge, maximum_matching};
 
 use super::{joined, read};
 

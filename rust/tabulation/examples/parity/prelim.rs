@@ -3,7 +3,7 @@ use std::str::SplitWhitespace;
 use mittab_tabulation::{
     legacy_random::LegacyRandom,
     pairing::PairingWeights,
-    prelim::{plan_prelim, Entrant, Policy},
+    prelim::{Entrant, Policy, plan_prelim},
     rankings::{Score, Stat},
 };
 
