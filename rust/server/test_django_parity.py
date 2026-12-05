@@ -3398,7 +3398,7 @@ def test_native_public_outrounds_match_the_visible_django_bracket_payload(html_a
         return json.loads(json.loads(b'"' + match[1] + b'"')) if match else None
 
     def compare(port, path, session=None):
-        for alias in ("default", "filesystem"):
+        for alias in ("default", "filesystem", "public"):
             caches[alias].clear()
         client = Client()
         if session:
@@ -3709,6 +3709,7 @@ def test_public_preliminary_pairings_and_missing_ballots_match_django_bytes(html
                     else:
                         TabSettings.set(key, value)
                 caches["default"].clear()
+                caches["public"].clear()
                 status, _, body = request(port, target)
                 golden = Client().get(target)
                 assert status == golden.status_code == 200
@@ -8681,7 +8682,7 @@ def test_warm_rankings_follow_committed_ballots_without_manual_refresh(html_asse
 
 
 @pytest.mark.django_db(transaction=True)
-def test_native_staff_rankings_and_report_match_reference():
+def test_native_staff_rankings_and_report_match_reference(html_assets):
     from mittab.apps.tab.judge_speaker_points import judge_speaker_metrics
     from mittab.apps.tab.models import RankingGroup
     from mittab.apps.tab.views.debater_views import get_speaker_rankings
@@ -8710,7 +8711,7 @@ def test_native_staff_rankings_and_report_match_reference():
             RoundStats.objects.create(round=played, debater=speakers[i], speaks=Decimal("25.2557") + i + number,
                                       ranks=i+1, debater_role=role)
     judges_url = "/judges/speaker-points/"
-    with rust_server() as port:
+    with rust_server(overrides=html_assets) as port:
         for url in ("/team/ranking/", "/team/rank/", "/debater/ranking/", "/debater/rank/", judges_url):
             assert request(port, url, cookie=board)[1]["Location"] == "/403/"
         status, _, team_ranks = request(port, "/team/rank/", cookie=staff)

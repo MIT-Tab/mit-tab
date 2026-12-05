@@ -334,7 +334,9 @@ class TestPublicCache(TestCase):
         self.assertIn("s-maxage=10", anon.get(url)["Cache-Control"])
 
         visitor_with_session = Client()
-        visitor_with_session.cookies[django_settings.SESSION_COOKIE_NAME] = "expired-session"
+        visitor_with_session.cookies[django_settings.SESSION_COOKIE_NAME] = (
+            "expired-session"
+        )
         staff = Client()
         staff_user = get_user_model().objects.create_user(username="pairings-staff")
         staff.force_login(staff_user)
