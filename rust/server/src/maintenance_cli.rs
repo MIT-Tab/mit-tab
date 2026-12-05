@@ -3,11 +3,11 @@ use std::{
     path::PathBuf, time::Duration,
 };
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use mittab_tabulation::{
     ballot_entry::ROLES, ballots::RoundFilter, legacy_random::LegacyRandom, rankings::Stat,
 };
 use reqwest::{Client, StatusCode, Url, header, redirect};
-use ring::rand::{SecureRandom, SystemRandom};
 use sqlx::MySqlPool;
 
 use crate::{

@@ -1,13 +1,14 @@
 [package]
 name = "mittab-server"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.94"
-publish = false
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8.8", default-features = false, features = ["form", "http1", "json", "matched-path", "multipart", "query", "tokio"] }
 aws-credential-types = "1"
+aws-lc-rs = "1.19.0"
 aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
 base64 = "0.22.1"
 bigdecimal = "0.4.11"
@@ -21,22 +22,22 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 indexmap = { version = "2", features = ["serde"] }
 minijinja = { version = "2.12", features = ["loader"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
-ring = "0.17.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "charset"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml_ng = "0.10.0"
-sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "panic", "ureq", "rustls"] }
+sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "panic", "reqwest", "rustls-no-provider"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "mysql-rsa", "tls-rustls-aws-lc-rs", "chrono"] }
 subtle = "2"
 tower-http = { version = "0.6", features = ["fs"] }
 unicode-normalization = "0.1.24"
 url = "2.5.8"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies.mittab-tabulation]
 path = "../tabulation"

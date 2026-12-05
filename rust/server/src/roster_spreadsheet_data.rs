@@ -143,10 +143,16 @@ pub async fn import(
     format: Format,
     input: Vec<u8>,
 ) -> Result<(), ImportError> {
-    let raw = tokio::task::spawn_blocking(move || spreadsheets::read_roster(format, &input))
+    let permit = spreadsheets::acquire_import_permit()
         .await
-        .map_err(|_| vec!["Unable to read the spreadsheet.".into()])?
-        .map_err(|error| vec![error])?;
+        .map_err(|message| vec![message.into()])?;
+    let raw = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        spreadsheets::read_roster(format, &input)
+    })
+    .await
+    .map_err(|_| vec!["Unable to read the spreadsheet.".into()])?
+    .map_err(|error| vec![error])?;
     let mut tx = app.db.begin().await.map_err(|_| database())?;
     lock_round(&mut tx).await.map_err(|_| database())?;
     let current = access::data_entry_actor(&mut tx, app, original, headers)

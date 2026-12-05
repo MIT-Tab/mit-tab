@@ -428,7 +428,11 @@ async fn import(
     let Some((format, bytes)) = file else {
         return invalid_upload(actor, "Choose a spreadsheet to import.");
     };
+    let Ok(permit) = spreadsheets::acquire_import_permit().await else {
+        return unavailable();
+    };
     let parsed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let rows = spreadsheets::read(format, &bytes).map_err(str::to_owned)?;
         apda_replacements(kind, rows)
     })

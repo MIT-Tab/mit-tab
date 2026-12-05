@@ -134,7 +134,7 @@ struct App {
     cache_shared_public_pages: bool,
     backups: Arc<backups::Backups>,
     django_secret: Option<Arc<str>>,
-    admin_notice_key: Arc<ring::hmac::Key>,
+    admin_notice_key: Arc<aws_lc_rs::hmac::Key>,
 }
 
 #[tokio::main]

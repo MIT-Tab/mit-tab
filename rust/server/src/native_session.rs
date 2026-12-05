@@ -1,4 +1,4 @@
-use ring::digest;
+use aws_lc_rs::digest;
 use sqlx::{MySqlConnection, MySqlPool};
 
 use crate::{

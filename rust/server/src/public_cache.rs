@@ -269,9 +269,9 @@ impl Page {
             Self::MissingBallots => 30,
             Self::StaffTeamRankings | Self::StaffSpeakerRankings => 300,
             Self::LiveResults => {
-                use ring::rand::SecureRandom;
+                use aws_lc_rs::rand::SecureRandom;
                 let mut jitter = [0u8];
-                let _ = ring::rand::SystemRandom::new().fill(&mut jitter);
+                let _ = aws_lc_rs::rand::SystemRandom::new().fill(&mut jitter);
                 60 + u64::from(jitter[0] % 31)
             }
             _ => 60,
@@ -450,9 +450,9 @@ impl PublicCache {
                 let brackets = &mut cache.brackets;
                 brackets.retain(|_, entry| entry.expires > now);
                 if brackets.len() < MAX_BRACKETS {
-                    use ring::rand::SecureRandom;
+                    use aws_lc_rs::rand::SecureRandom;
                     let mut jitter = [0u8];
-                    let _ = ring::rand::SystemRandom::new().fill(&mut jitter);
+                    let _ = aws_lc_rs::rand::SystemRandom::new().fill(&mut jitter);
                     brackets.entry(key).or_insert_with(|| BracketEntry {
                         expires: now + Duration::from_secs(60 + u64::from(jitter[0] % 21)),
                         data: data.clone(),

@@ -350,18 +350,17 @@ impl<'a> Matcher<'a> {
         path.step();
         while children[path.index()] != entry {
             let child = children[path.index()];
-            if self.blossoms[child].label != Label::Even {
-                if let Some(vertex) = self
+            if self.blossoms[child].label != Label::Even
+                && let Some(vertex) = self
                     .leaves(child)
                     .into_iter()
                     .find(|&vertex| self.blossoms[vertex].label != Label::Free)
-                {
-                    debug_assert_eq!(self.blossoms[vertex].label, Label::Odd);
-                    self.blossoms[vertex].label = Label::Free;
-                    let base_mate = self.mate[self.blossoms[child].base.unwrap()].unwrap();
-                    self.blossoms[self.endpoints[base_mate]].label = Label::Free;
-                    self.assign_label(vertex, Label::Odd, self.blossoms[vertex].incoming);
-                }
+            {
+                debug_assert_eq!(self.blossoms[vertex].label, Label::Odd);
+                self.blossoms[vertex].label = Label::Free;
+                let base_mate = self.mate[self.blossoms[child].base.unwrap()].unwrap();
+                self.blossoms[self.endpoints[base_mate]].label = Label::Free;
+                self.assign_label(vertex, Label::Odd, self.blossoms[vertex].incoming);
             }
             path.step();
         }
@@ -518,33 +517,34 @@ impl<'a> Matcher<'a> {
 
         // The comparisons must stay in this order for equal-weight matchings.
         for vertex in 0..count {
-            if self.blossoms[self.containing[vertex]].label == Label::Free {
-                if let Some(edge) = self.blossoms[vertex].best_edge {
-                    let slack = self.slack(edge);
-                    if slack < delta {
-                        delta = slack;
-                        let (first, second) = self.edges[edge].vertices();
-                        let from = if self.blossoms[self.containing[first]].label == Label::Free {
-                            second
-                        } else {
-                            first
-                        };
-                        action = AddEdge { edge, from };
-                    }
+            if self.blossoms[self.containing[vertex]].label == Label::Free
+                && let Some(edge) = self.blossoms[vertex].best_edge
+            {
+                let slack = self.slack(edge);
+                if slack < delta {
+                    delta = slack;
+                    let (first, second) = self.edges[edge].vertices();
+                    let from = if self.blossoms[self.containing[first]].label == Label::Free {
+                        second
+                    } else {
+                        first
+                    };
+                    action = AddEdge { edge, from };
                 }
             }
         }
         for blossom in &self.blossoms {
-            if blossom.parent.is_none() && blossom.label == Label::Even {
-                if let Some(edge) = blossom.best_edge {
-                    let half_slack = self.slack(edge) / 2.0;
-                    if half_slack < delta {
-                        delta = half_slack;
-                        action = AddEdge {
-                            edge,
-                            from: self.edges[edge].first,
-                        };
-                    }
+            if blossom.parent.is_none()
+                && blossom.label == Label::Even
+                && let Some(edge) = blossom.best_edge
+            {
+                let half_slack = self.slack(edge) / 2.0;
+                if half_slack < delta {
+                    delta = half_slack;
+                    action = AddEdge {
+                        edge,
+                        from: self.edges[edge].first,
+                    };
                 }
             }
         }

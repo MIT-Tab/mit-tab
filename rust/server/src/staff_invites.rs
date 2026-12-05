@@ -1,3 +1,4 @@
+use aws_lc_rs::{digest, hmac};
 use axum::{
     Extension, Form,
     extract::{Path, State},
@@ -7,7 +8,6 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{NaiveDate, NaiveDateTime, Utc};
 use minijinja::{Value, context};
-use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
 use sqlx::{MySqlConnection, Row};
 

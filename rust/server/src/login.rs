@@ -1,3 +1,9 @@
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::{
     Form,
     extract::{Query, State},
@@ -5,9 +11,12 @@ use axum::{
     response::Response,
 };
 use minijinja::context;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use unicode_normalization::UnicodeNormalization;
+
+static PASSWORD_VERIFY_LIMIT: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(8)));
 
 use crate::{
     App, access, legacy_html,
@@ -141,22 +150,33 @@ async fn verified_account(
     .bind(username)
     .fetch_optional(&app.db)
     .await?;
-    let account = tokio::task::spawn_blocking(move || match row {
-        Some((id, encoded, staff, superuser, board))
-            if passwords::verify(password.as_bytes(), &encoded) =>
-        {
-            Some(Account {
-                id,
-                password: encoded,
-                staff,
-                superuser,
-                board: board != 0,
-            })
-        }
-        Some(_) => None,
-        None => {
-            passwords::dummy_verify(password.as_bytes());
-            None
+    let permit = tokio::time::timeout(
+        Duration::from_secs(5),
+        PASSWORD_VERIFY_LIMIT.clone().acquire_owned(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| sqlx::Error::Protocol("Credential verification capacity exceeded".into()))?;
+    let account = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match row {
+            Some((id, encoded, staff, superuser, board))
+                if passwords::verify(password.as_bytes(), &encoded) =>
+            {
+                Some(Account {
+                    id,
+                    password: encoded,
+                    staff,
+                    superuser,
+                    board: board != 0,
+                })
+            }
+            Some(_) => None,
+            None => {
+                passwords::dummy_verify(password.as_bytes());
+                None
+            }
         }
     })
     .await

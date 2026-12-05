@@ -1026,7 +1026,7 @@ async fn delete(
         && proof.as_ref().is_none_or(|proof| {
             let submitted = post.and_then(|post| hex::decode(post.get("mittab_delete_scope")).ok());
             submitted.is_none_or(|tag| {
-                ring::hmac::verify(&page.app.admin_notice_key, proof, &tag).is_err()
+                aws_lc_rs::hmac::verify(&page.app.admin_notice_key, proof, &tag).is_err()
             })
         });
     if confirmed && !stale {
@@ -1118,9 +1118,9 @@ async fn delete(
         model.plural
     };
     let protected = denied.map(|message| format!("\t<li>{}</li>", escape(message)));
-    let token = proof
-        .filter(|_| denied.is_none())
-        .map(|proof| hex::encode(ring::hmac::sign(&page.app.admin_notice_key, &proof).as_ref()));
+    let token = proof.filter(|_| denied.is_none()).map(|proof| {
+        hex::encode(aws_lc_rs::hmac::sign(&page.app.admin_notice_key, &proof).as_ref())
+    });
     let title = if stale {
         "Review updated deletion".into()
     } else if denied.is_some() {

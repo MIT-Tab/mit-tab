@@ -1048,7 +1048,7 @@ pub async fn checkin_snapshot(
     id: i32,
     locked: bool,
 ) -> Result<CheckinSnapshot, sqlx::Error> {
-    use ring::digest::{Context, SHA256};
+    use aws_lc_rs::digest::{Context, SHA256};
     let settings = Settings::load(db, &["tot_rounds"]).await?;
     let rounds = 0..=settings.integer("tot_rounds", 6).clamp(0, 50);
     let (table, column) = kind.checkin_table();

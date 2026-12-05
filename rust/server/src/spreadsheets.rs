@@ -1,10 +1,31 @@
-use std::{collections::BTreeMap, io::Cursor};
+use std::{
+    collections::BTreeMap,
+    io::{BufReader, Cursor, Read},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use excelerate::{
     model::{CellValue, Spreadsheet, Worksheet},
     reader::{xls::read_xls_from, xlsx::read_xlsx_from_limited},
     writer::{write_xls_to, write_xlsx_to},
 };
+use quick_xml::{Reader as XmlReader, events::Event};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+static IMPORT_LIMIT: LazyLock<std::sync::Arc<Semaphore>> =
+    LazyLock::new(|| std::sync::Arc::new(Semaphore::new(4)));
+
+pub async fn acquire_import_permit() -> Result<OwnedSemaphorePermit, &'static str> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        IMPORT_LIMIT.clone().acquire_owned(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or("Too many spreadsheet imports are already running. Try again shortly.")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -193,9 +214,12 @@ pub fn read(format: Format, input: &[u8]) -> Result<Rows, &'static str> {
                 .collect::<Result<_, _>>()?
         }
         Format::Xls | Format::Xlsx => {
+            if format == Format::Xlsx {
+                preflight_xlsx(input)?;
+            }
             let file = match format {
                 Format::Xls => read_xls_from(input),
-                Format::Xlsx => read_xlsx_from_limited(Cursor::new(input), 32 * 1024 * 1024),
+                Format::Xlsx => read_xlsx_from_limited(Cursor::new(input), MAX_DECODED_TEXT as u64),
                 Format::Csv => unreachable!(),
             }
             .map_err(|_| UNREADABLE)?;
@@ -245,6 +269,196 @@ pub fn read(format: Format, input: &[u8]) -> Result<Rows, &'static str> {
         return Err("The spreadsheet exceeds the row or column limit.");
     }
     Ok(rows)
+}
+
+fn preflight_xlsx(input: &[u8]) -> Result<(), &'static str> {
+    const MAX_ENTRIES: usize = 512;
+    const MAX_SHARED_STRINGS: usize = 500_000;
+    const TOO_MUCH_TEXT: &str = "The spreadsheet contains too much cell text.";
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(input)).map_err(|_| UNREADABLE)?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(UNREADABLE);
+    }
+
+    // Enforce an absolute decompressed budget across all entries (declared and actual bytes)
+    // before excelerate parses the workbook, preventing zip-ratio bypasses.
+    let mut total_declared: u64 = 0;
+    let mut shared_strings_index = None;
+    let mut worksheet_indices = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index).map_err(|_| UNREADABLE)?;
+        total_declared = total_declared.saturating_add(entry.size());
+        if total_declared > MAX_DECODED_TEXT as u64 {
+            return Err(TOO_MUCH_TEXT);
+        }
+        let normalized = entry.name().replace('\\', "/").to_ascii_lowercase();
+        if normalized == "xl/sharedstrings.xml" {
+            shared_strings_index = Some(index);
+        } else if normalized.starts_with("xl/worksheets/") && normalized.ends_with(".xml") {
+            worksheet_indices.push(index);
+        }
+    }
+
+    let mut total_expanded: u64 = 0;
+    let mut scratch = [0_u8; 8192];
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
+        let remaining = (MAX_DECODED_TEXT as u64).saturating_sub(total_expanded);
+        let mut bounded = entry.take(remaining.saturating_add(1));
+        loop {
+            let read = bounded.read(&mut scratch).map_err(|_| UNREADABLE)?;
+            if read == 0 {
+                break;
+            }
+            total_expanded = total_expanded.saturating_add(read as u64);
+            if total_expanded > MAX_DECODED_TEXT as u64 {
+                return Err(TOO_MUCH_TEXT);
+            }
+        }
+    }
+
+    // Measure each shared string's byte length without cloning its text, then stream
+    // every worksheet to bound materialized cell count and cloned rich-text bytes.
+    let mut shared_lengths = Vec::new();
+    if let Some(index) = shared_strings_index {
+        let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
+        let mut reader = XmlReader::from_reader(BufReader::new(entry));
+        let mut buf = Vec::new();
+        let mut in_si = false;
+        let mut in_text = false;
+        let mut current_len: usize = 0;
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(event)) => match xml_local_name(event.name().as_ref()) {
+                    "si" => {
+                        in_si = true;
+                        current_len = 0;
+                    }
+                    "t" if in_si => in_text = true,
+                    _ => {}
+                },
+                Ok(Event::Empty(event)) if xml_local_name(event.name().as_ref()) == "si" => {
+                    if shared_lengths.len() >= MAX_SHARED_STRINGS {
+                        return Err(TOO_MUCH_TEXT);
+                    }
+                    shared_lengths.push(0);
+                }
+                Ok(Event::Text(text)) if in_text => {
+                    current_len = current_len.saturating_add(text.len());
+                }
+                Ok(Event::CData(text)) if in_text => {
+                    current_len = current_len.saturating_add(text.len());
+                }
+                Ok(Event::End(event)) => match xml_local_name(event.name().as_ref()) {
+                    "t" => in_text = false,
+                    "si" if in_si => {
+                        if shared_lengths.len() >= MAX_SHARED_STRINGS {
+                            return Err(TOO_MUCH_TEXT);
+                        }
+                        shared_lengths.push(current_len);
+                        in_si = false;
+                        in_text = false;
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) => break,
+                Err(_) => return Err(UNREADABLE),
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    let mut total_cells: usize = 0;
+    let mut total_materialized: usize = 0;
+    for index in worksheet_indices {
+        let entry = archive.by_index(index).map_err(|_| UNREADABLE)?;
+        let mut reader = XmlReader::from_reader(BufReader::new(entry));
+        let mut buf = Vec::new();
+        let mut cell_is_shared = false;
+        let mut in_value = false;
+        let mut in_inline_text = false;
+        let mut shared_ref_text = String::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(event)) => match xml_local_name(event.name().as_ref()) {
+                    "c" => {
+                        total_cells = total_cells.saturating_add(1);
+                        if total_cells > MAX_CELLS {
+                            return Err(LIMIT);
+                        }
+                        cell_is_shared = cell_type_is_shared(&event);
+                        shared_ref_text.clear();
+                    }
+                    "v" if cell_is_shared => {
+                        in_value = true;
+                        shared_ref_text.clear();
+                    }
+                    "t" => in_inline_text = true,
+                    _ => {}
+                },
+                Ok(Event::Empty(event)) if xml_local_name(event.name().as_ref()) == "c" => {
+                    total_cells = total_cells.saturating_add(1);
+                    if total_cells > MAX_CELLS {
+                        return Err(LIMIT);
+                    }
+                }
+                Ok(Event::Text(text)) => {
+                    if in_value && cell_is_shared {
+                        shared_ref_text.push_str(text.as_ref());
+                    } else if in_inline_text {
+                        total_materialized = total_materialized.saturating_add(text.len());
+                        if total_materialized > MAX_DECODED_TEXT {
+                            return Err(TOO_MUCH_TEXT);
+                        }
+                    }
+                }
+                Ok(Event::CData(text)) if in_inline_text => {
+                    total_materialized = total_materialized.saturating_add(text.len());
+                    if total_materialized > MAX_DECODED_TEXT {
+                        return Err(TOO_MUCH_TEXT);
+                    }
+                }
+                Ok(Event::End(event)) => match xml_local_name(event.name().as_ref()) {
+                    "v" => {
+                        if in_value && cell_is_shared {
+                            if let Ok(shared_idx) = shared_ref_text.trim().parse::<usize>()
+                                && let Some(&byte_len) = shared_lengths.get(shared_idx)
+                            {
+                                total_materialized = total_materialized.saturating_add(byte_len);
+                                if total_materialized > MAX_DECODED_TEXT {
+                                    return Err(TOO_MUCH_TEXT);
+                                }
+                            }
+                            in_value = false;
+                        }
+                    }
+                    "t" => in_inline_text = false,
+                    "c" => {
+                        cell_is_shared = false;
+                        in_value = false;
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) => break,
+                Err(_) => return Err(UNREADABLE),
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    Ok(())
+}
+
+fn xml_local_name(raw: &str) -> &str {
+    raw.rsplit(':').next().unwrap_or(raw)
+}
+
+fn cell_type_is_shared(event: &quick_xml::events::BytesStart<'_>) -> bool {
+    event.attributes().flatten().any(|attribute| {
+        xml_local_name(attribute.key.as_ref()) == "t" && attribute.value.as_ref() == "s"
+    })
 }
 
 fn source_text_bytes(value: &CellValue) -> usize {
@@ -385,5 +599,47 @@ mod tests {
             assert_eq!(read[1].1, rows[0]);
             assert_eq!(read[2].1, rows[1]);
         }
+    }
+
+    #[test]
+    fn xlsx_preflight_rejects_repeated_rich_text_shared_string_bomb() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buffer);
+            let options = SimpleFileOptions::default();
+            zip.start_file("[Content_Types].xml", options).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#).unwrap();
+
+            // One 64 KiB rich-text shared string referenced 600 times -> ~38.4 MiB materialized
+            // while the entire compressed XLSX is only a few kilobytes.
+            let big_run = "A".repeat(64 * 1024);
+            let shared_strings = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="600" uniqueCount="1"><si><r><t>{big_run}</t></r></si></sst>"#
+            );
+            zip.start_file("xl/sharedStrings.xml", options).unwrap();
+            zip.write_all(shared_strings.as_bytes()).unwrap();
+
+            let mut sheet = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+            );
+            for row in 1..=600 {
+                sheet.push_str(&format!(
+                    r#"<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>"#
+                ));
+            }
+            sheet.push_str("</sheetData></worksheet>");
+            zip.start_file("xl/worksheets/sheet1.xml", options).unwrap();
+            zip.write_all(sheet.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let payload = buffer.into_inner();
+        assert!(payload.len() < 32 * 1024);
+        assert_eq!(
+            read(Format::Xlsx, &payload),
+            Err("The spreadsheet contains too much cell text.")
+        );
     }
 }

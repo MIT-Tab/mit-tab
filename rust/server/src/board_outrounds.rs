@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::{
     Extension, Form,
     extract::{Path, State, rejection::FormRejection},
@@ -11,7 +12,6 @@ use mittab_tabulation::{
     ballots::{RoundFilter, ScoringPolicy},
     bracket::opening_matchups,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::MySqlConnection;

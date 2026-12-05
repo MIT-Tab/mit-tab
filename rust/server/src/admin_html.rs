@@ -1,5 +1,9 @@
 use std::sync::LazyLock;
 
+use aws_lc_rs::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use axum::{
     http::{HeaderMap, StatusCode},
     response::{Html, Response},
@@ -7,10 +11,6 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use minijinja::{Environment, Value, context};
-use ring::{
-    hmac,
-    rand::{SecureRandom, SystemRandom},
-};
 use serde::{Deserialize, Serialize};
 use sqlx::MySqlConnection;
 

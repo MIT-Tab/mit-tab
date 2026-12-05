@@ -1,3 +1,4 @@
+use aws_lc_rs::hmac;
 use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
@@ -5,7 +6,6 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use minijinja::{Value, context};
-use ring::hmac;
 use serde::Serialize;
 
 use crate::{App, access, legacy_html, legacy_session::cookie, login};

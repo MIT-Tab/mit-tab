@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use aws_lc_rs::hmac;
 use axum::{
     Extension, Router,
     body::Bytes,
@@ -10,7 +11,6 @@ use axum::{
 };
 use chrono::NaiveDateTime;
 use minijinja::{Value, context};
-use ring::hmac;
 use sqlx::{Acquire, AssertSqlSafe, MySql, MySqlConnection, QueryBuilder, Transaction};
 
 use crate::{

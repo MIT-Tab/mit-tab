@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
+use aws_lc_rs::hmac;
 use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
 use minijinja::{Value, context};
-use ring::hmac;
 use sqlx::MySqlConnection;
 
 use crate::{

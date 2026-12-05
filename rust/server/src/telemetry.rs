@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use axum::{
     extract::{MatchedPath, Request},
@@ -6,10 +6,31 @@ use axum::{
     response::Response,
 };
 use sentry::{
-    ClientInitGuard, ClientOptions, TransactionContext,
+    ClientInitGuard, ClientOptions, TransactionContext, Transport, TransportFactory,
     protocol::{Event, Level, SpanStatus},
+    transports::ReqwestHttpTransportOptions,
     types::Dsn,
 };
+
+struct BoundedHttpTransportFactory;
+
+impl TransportFactory for BoundedHttpTransportFactory {
+    fn create_transport_with_options(
+        &self,
+        options: sentry::TransportOptions,
+    ) -> Arc<dyn Transport> {
+        let transport_options = ReqwestHttpTransportOptions::from(options);
+        let transport_options = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(client) => transport_options.with_client(client),
+            Err(_) => transport_options,
+        };
+        Arc::new(transport_options.build())
+    }
+}
 
 pub fn init() -> Option<ClientInitGuard> {
     let address = std::env::var("SENTRY_DSN")
@@ -41,9 +62,10 @@ pub fn init() -> Option<ClientInitGuard> {
         .traces_sample_rate(traces_sample_rate)
         .default_integrations(false)
         .send_default_pii(false);
-    options.integrations.push(std::sync::Arc::new(
+    options.integrations.push(Arc::new(
         sentry::integrations::panic::PanicIntegration::new(),
     ));
+    options.transport = Some(Arc::new(BoundedHttpTransportFactory));
     options.dsn = Some(dsn);
     options.environment = environment;
     options.release = release;

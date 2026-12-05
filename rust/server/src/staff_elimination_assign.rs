@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::http::HeaderMap;
 use mittab_tabulation::{
     judges::{self, Debate, Judge, JudgeError, OutroundGroup, OutroundPolicy, Panel, RankingMode},
     legacy_random::LegacyRandom,
     rooms::{Room, Tag, assign_rooms},
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use sqlx::{MySqlConnection, QueryBuilder};
 
 use crate::{

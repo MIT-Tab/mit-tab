@@ -1,12 +1,12 @@
 use std::num::NonZeroU32;
 
+use aws_lc_rs::{
+    pbkdf2::{self, PBKDF2_HMAC_SHA256},
+    rand::{SecureRandom, SystemRandom},
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
-use ring::{
-    pbkdf2::{self, PBKDF2_HMAC_SHA256},
-    rand::{SecureRandom, SystemRandom},
 };
 
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();

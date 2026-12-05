@@ -262,7 +262,7 @@ pub fn revision(app: &App, form: &Registration) -> String {
     // Only editable values belong to this revision. Private addresses were removed
     // by entry(), and a server-only signature keeps the revision opaque.
     let bytes = serde_json::to_vec(form).expect("registration form serializable");
-    let signature = ring::hmac::sign(&app.admin_notice_key, &bytes);
+    let signature = aws_lc_rs::hmac::sign(&app.admin_notice_key, &bytes);
     hex::encode(signature.as_ref())
 }
 

@@ -1,12 +1,12 @@
 use std::io::Read;
 
+use aws_lc_rs::{digest, hmac};
 use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::read::ZlibDecoder;
-use ring::{digest, hmac};
 use serde::Deserialize;
 use sqlx::{MySqlConnection, MySqlPool};
 

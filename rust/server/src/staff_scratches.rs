@@ -1,3 +1,4 @@
+use aws_lc_rs::hmac;
 use axum::{
     Extension, Router,
     body::Bytes,
@@ -9,7 +10,6 @@ use axum::{
 };
 use chrono::NaiveDateTime;
 use minijinja::{Value, context};
-use ring::hmac;
 use serde::Serialize;
 use serde_json::json;
 use sqlx::{MySqlConnection, QueryBuilder};

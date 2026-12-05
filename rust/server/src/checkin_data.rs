@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use chrono::NaiveDateTime;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use sqlx::{MySqlConnection, QueryBuilder};
 

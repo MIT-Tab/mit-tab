@@ -1,3 +1,4 @@
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::{
     Extension, Router,
     body::Bytes,
@@ -7,7 +8,6 @@ use axum::{
     routing::get,
 };
 use minijinja::context;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use sqlx::{AssertSqlSafe, MySqlPool};
 

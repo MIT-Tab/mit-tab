@@ -189,7 +189,7 @@ const NOUNS: &[&str] = &[
     "wind",
     "wood",
 ];
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use sqlx::MySqlConnection;
 
 #[derive(Clone, Copy)]

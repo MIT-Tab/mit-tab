@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
+use aws_lc_rs::digest;
 use chrono::NaiveDateTime;
-use ring::digest;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, MySqlConnection};

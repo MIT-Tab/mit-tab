@@ -180,8 +180,8 @@ pub async fn break_revision(
         .collect();
     let snapshot = serde_json::to_vec(&(pairings, seeds, challenges, policy))
         .expect("serializable break snapshot");
-    Ok(Some(hex::encode(ring::digest::digest(
-        &ring::digest::SHA256,
+    Ok(Some(hex::encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
         &snapshot,
     ))))
 }

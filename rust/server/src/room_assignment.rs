@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use mittab_tabulation::{
     ballots::ScoringPolicy,
     legacy_random::LegacyRandom,
     rankings::{Score, Stat},
     rooms::{Room, RoomError, Tag, assign_rooms},
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use sqlx::MySqlConnection;
 
 use crate::{settings::Settings, staff_pairing::ChangeError, tournament_data::TournamentData};

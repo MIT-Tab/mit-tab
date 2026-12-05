@@ -225,10 +225,59 @@ pub fn origin(headers: &HeaderMap) -> Option<String> {
         "http"
     };
     let host = headers.get(header::HOST)?.to_str().ok()?;
-    let host = host.parse::<axum::http::uri::Authority>().ok()?;
-    if host.as_str().contains('@') {
+    let authority = host.parse::<axum::http::uri::Authority>().ok()?;
+    if authority.as_str().contains('@') {
         return None;
     }
-    let url = aws_http::https_endpoint(&format!("{scheme}://{host}"))?;
+    if !allowed_email_host(authority.host()) {
+        return None;
+    }
+    let url = aws_http::https_endpoint(&format!("{scheme}://{authority}"))?;
     Some(url.origin().ascii_serialization())
+}
+
+fn allowed_email_host(host: &str) -> bool {
+    let Some(configured) = env_value("MITTAB_ALLOWED_HOSTS").or_else(|| env_value("ALLOWED_HOSTS"))
+    else {
+        return true;
+    };
+    host_matches_allowlist(host, &configured)
+}
+
+fn host_matches_allowlist(host: &str, allowlist: &str) -> bool {
+    let normalized = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    allowlist
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|pattern| {
+            if pattern == "*" {
+                return true;
+            }
+            let pattern = pattern.to_ascii_lowercase();
+            if let Some(suffix) = pattern.strip_prefix('.') {
+                normalized == suffix
+                    || normalized
+                        .strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            } else {
+                normalized == pattern
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_matches_allowlist;
+
+    #[test]
+    fn allowed_hosts_matches_exact_subdomain_and_rejects_untrusted_hosts() {
+        let list = "tab.example.org, .mit-tab.org";
+        assert!(host_matches_allowlist("tab.example.org", list));
+        assert!(host_matches_allowlist("TAB.EXAMPLE.ORG", list));
+        assert!(host_matches_allowlist("harvard.mit-tab.org", list));
+        assert!(host_matches_allowlist("mit-tab.org", list));
+        assert!(!host_matches_allowlist("evil-mit-tab.org", list));
+        assert!(!host_matches_allowlist("attacker.invalid", list));
+    }
 }
