@@ -214,9 +214,10 @@ def get_speaker_rankings(request=None):
 
 
 def rank_debaters(request):
+    adjusted = int(bool(TabSettings.get(SPEAKER_SINGLE_ADJUSTED_RANKINGS_SETTING, 0)))
     debaters, nov_debaters = cache_logic.cache_tabulation_result(
         get_speaker_rankings,
-        "speaker_rankings",
+        f"speaker_rankings:{adjusted}",
         request
     )
 
