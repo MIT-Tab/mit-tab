@@ -12697,4 +12697,101 @@ def test_live_results_cache_hits_avoid_round_lock_and_arbitrary_host_eviction():
                 assert data["tournament"]["name"] == "Live Cache Tournament"
 
 
+@pytest.mark.django_db(transaction=True)
+def test_failed_staff_invites_preserve_accounts_and_permissions(html_assets):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from mittab.apps.tab.auth_roles import PRESET_DATA_ENTRY_HELPER, apply_staff_permission_preset
+    from mittab.apps.tab.models import StaffInviteEmailLog
+
+    class FailingSes(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"message":"SES down"}')
+
+        def log_message(self, *_args):
+            pass
+
+    tab = legacy_tab_session("failed-invite-tab")
+    TabSettings.set("cur_round", 1)
+    TabSettings.set("start_tournament_wizard_completed", 1)
+    helper = get_user_model().objects.create_user(
+        username="existing-helper", email="helper-keep@example.test",
+        password="existing_helper_pw_123", is_staff=True, is_active=True,
+    )
+    apply_staff_permission_preset(helper, PRESET_DATA_ENTRY_HELPER)
+    disabled = get_user_model().objects.create_user(
+        username="disabled-helper", email="disabled-keep@example.test",
+        password="disabled_helper_pw_123", is_staff=True, is_active=False,
+    )
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FailingSes)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        with rust_server(overrides={
+                **html_assets,
+                "AWS_SES_ACCESS_KEY_ID": "fixture-access",
+                "AWS_SES_SECRET_ACCESS_KEY": "fixture-secret",
+                "MITTAB_SES_ENDPOINT": endpoint,
+                "EMAIL_FROM_ADDRESS": "tab@example.test",
+                "MITTAB_PUBLIC_URL": "https://tournament.example.test",
+        }) as port:
+            csrf = "d" * 32
+            headers = {"Cookie": f"sessionid={tab}; csrftoken={csrf}"}
+
+            # 1. Failed new invite leaves no auth_user row and logs failure
+            resp = request(port, "/staff/invite/", method="POST", extra_headers=headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "email": "brand-new-fail@example.test",
+                "username": "brand-new-fail",
+                "permission_preset": "full_tab_staff",
+            })
+            assert resp[0] == 422
+            assert not get_user_model().objects.filter(username="brand-new-fail").exists()
+            assert StaffInviteEmailLog.objects.filter(username="brand-new-fail", successful=False).exists()
+
+            # 2. Failed reinvite of active helper preserves non-superuser status and original group
+            resp = request(port, "/staff/invite/", method="POST", extra_headers=headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "email": helper.email,
+                "username": helper.username,
+                "permission_preset": "full_tab_staff",
+            })
+            assert resp[0] == 422
+            helper.refresh_from_db()
+            assert not helper.is_superuser
+            assert list(helper.groups.values_list("name", flat=True)) == ["MIT-TAB: Data entry helper"]
+            assert StaffInviteEmailLog.objects.filter(username=helper.username, successful=False).exists()
+
+            # 3. Failed reinvite of disabled staff account keeps it disabled and non-superuser
+            resp = request(port, "/staff/invite/", method="POST", extra_headers=headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "email": disabled.email,
+                "username": disabled.username,
+                "permission_preset": "full_tab_staff",
+            })
+            assert resp[0] == 422
+            disabled.refresh_from_db()
+            assert not disabled.is_active and not disabled.is_superuser
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM mittab_staff_invite_token WHERE user_id IN (%s, %s)",
+                    [helper.id, disabled.id],
+                )
+                assert cursor.fetchone()[0] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+
 
