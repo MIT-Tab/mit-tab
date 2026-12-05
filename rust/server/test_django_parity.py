@@ -12913,6 +12913,157 @@ def test_staff_invite_phase3_failure_and_stranded_placeholder_recovery(html_asse
         server.server_close()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_native_shared_public_cache_headers_match_django(html_assets):
+    tab = legacy_tab_session("shared-cache-tab")
+    board = legacy_tab_session("shared-cache-board")
+    get_user_model().objects.get(username="shared-cache-board").groups.add(Group.objects.create(name="APDA Board"))
+    TabSettings.set("cur_round", 2)
+    TabSettings.set("tot_rounds", 1)
+    TabSettings.set("teams_public", 1)
+    TabSettings.set("judges_public", 1)
+    TabSettings.set("motions_enabled", 1)
+    TabSettings.set("pairings_released", 0)
+    school = School.objects.create(name="Cache Header School")
+    gov = Team.objects.create(school=school, name="Cache Gov", seed=0)
+    opp = Team.objects.create(school=school, name="Cache Opp", seed=0)
+    Round.objects.create(round_number=1, gov_team=gov, opp_team=opp, victor=Round.GOV)
+    caches["public"].clear()
+    cache_logic.clear_cache()
+
+    with rust_server(overrides=html_assets) as port:
+        # Anonymous GET and HEAD 200 public HTML emit shared CDN cache headers matching Django
+        for path in ("/public/teams/", "/public/judges/", "/public/motions/", "/public/access-error/"):
+            for method in ("GET", "HEAD"):
+                status, headers, _ = request(port, path, method=method)
+                assert status == 200
+                assert headers["Cache-Control"] == "public, max-age=10, s-maxage=10, must-revalidate", (path, method)
+                assert headers["Vary"] == "Cookie", (path, method)
+                django_resp = getattr(Client(), method.lower())(path)
+                assert django_resp.status_code == 200
+                assert django_resp["Cache-Control"] == headers["Cache-Control"]
+                assert django_resp["Vary"] == headers["Vary"]
+
+        # Cookies (sessionid or messages), query params, redirects, staff, and board remain private
+        for label, path, extra, expected_status in (
+            ("messages cookie", "/public/teams/", {"Cookie": "messages=flash-token"}, 200),
+            ("sessionid cookie", "/public/teams/", {"Cookie": "sessionid=stale-token"}, 200),
+            ("query string", "/public/teams/?preview=1", None, 200),
+            ("disabled redirect", "/public/team-rankings/", None, 302),
+            ("authenticated staff", "/public/teams/", {"Cookie": f"sessionid={tab}"}, 200),
+            ("board user", "/public/teams/", {"Cookie": f"sessionid={board}"}, 200),
+        ):
+            status, headers, _ = request(port, path, extra_headers=extra)
+            assert status == expected_status, (label, status)
+            assert headers["Cache-Control"] == "private, no-store", (label, headers.get("Cache-Control"))
+
+    # Disabling shared public caching switches anonymous 200 HTML back to private, no-store
+    with rust_server(overrides={**html_assets, "MITTAB_SHARED_PUBLIC_CACHE": "0"}) as port:
+        status, headers, _ = request(port, "/public/teams/")
+        assert status == 200
+        assert headers["Cache-Control"] == "private, no-store"
 
 
+@pytest.mark.django_db(transaction=True)
+def test_native_shared_mysql_restricted_tenant_backup_and_restore(html_assets, tmp_path):
+    tenant_db = f"{connection.settings_dict['NAME']}_shared_tenant"
+    tenant_user = f"mt_t_{abs(hash(tenant_db)) % 1000000}"
+    tenant_pass = "restricted_tenant_pw_123"
+    backup_dir = tmp_path / "shared-backups"
+    backup_dir.mkdir()
+
+    with connection.cursor() as cursor:
+        cursor.execute(f"DROP DATABASE IF EXISTS `{tenant_db}`")
+        cursor.execute(f"CREATE DATABASE `{tenant_db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+        for host in ("127.0.0.1", "localhost"):
+            cursor.execute(f"DROP USER IF EXISTS '{tenant_user}'@'{host}'")
+            cursor.execute(
+                f"CREATE USER '{tenant_user}'@'{host}' IDENTIFIED BY %s "
+                "WITH MAX_USER_CONNECTIONS 4",
+                [tenant_pass],
+            )
+            cursor.execute(
+                f"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, "
+                f"CREATE TEMPORARY TABLES, LOCK TABLES, REFERENCES "
+                f"ON `{tenant_db}`.* TO '{tenant_user}'@'{host}'"
+            )
+        cursor.execute("FLUSH PRIVILEGES")
+
+    try:
+        tenant_env = {
+            **html_assets,
+            "MYSQL_DATABASE": tenant_db,
+            "MYSQL_USER": tenant_user,
+            "MYSQL_PASSWORD": tenant_pass,
+            "MYSQL_SHARED_CLUSTER": "true",
+            "BACKUP_STORAGE": "LOCAL",
+            "BACKUP_PREFIX": str(backup_dir),
+        }
+        init_res = rust_command("init", tenant_db, overrides={
+            **tenant_env,
+            "TAB_PASSWORD": "shared_tab_password_123",
+            "ENTRY_PASSWORD": "shared_entry_password_123",
+        })
+        assert init_res.returncode == 0, init_res.stderr
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"UPDATE `{tenant_db}`.tab_tabsettings SET value = 1, value_string = NULL "
+                "WHERE `key` = 'start_tournament_wizard_completed'"
+            )
+        with rust_server(overrides=tenant_env) as port:
+            status, headers, _ = sign_in(port, "tab", "shared_tab_password_123")
+            assert status == 302
+            cookies = load_cookies(headers)
+            session = cookies["sessionid"].value
+            csrf = cookies["csrftoken"].value
+            auth_headers = {"Cookie": f"sessionid={session}; csrftoken={csrf}"}
+
+            # Create a school, take a shared-MySQL backup under MAX_USER_CONNECTIONS=4
+            created_school = request(port, "/enter_school/", method="POST", extra_headers=auth_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "name": "Restricted Tenant School",
+            })
+            assert created_school[0] == 302
+            backed_up = request(port, "/pairing/backup/", method="POST", extra_headers=auth_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "backup_name": "SharedTenantSnap",
+            })
+            assert backed_up[0] == 302
+            dumps = sorted(backup_dir.glob("*.dump.sql"))
+            assert len(dumps) == 1
+            dump_key = dumps[0].name[:-len(".dump.sql")]
+            dump_bytes = dumps[0].read_bytes()
+            assert b"LOCK TABLES" not in dump_bytes
+
+            # Add a second school, then restore the snapshot and verify rollback to 1 school
+            extra_school = request(port, "/enter_school/", method="POST", extra_headers=auth_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "name": "Post-Snapshot School",
+            })
+            assert extra_school[0] == 302
+            restored = request(port, f"/backup/restore/{dump_key}/", method="POST", extra_headers=auth_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "confirm": "1",
+            })
+            assert restored[0] == 302 and restored[1]["Location"] == "/public/login/"
+            with connection.cursor() as cursor:
+                cursor.execute(f"SELECT name FROM `{tenant_db}`.tab_school ORDER BY name")
+                assert [row[0] for row in cursor.fetchall()] == ["Restricted Tenant School"]
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE IF EXISTS `{tenant_db}`")
+            for host in ("127.0.0.1", "localhost"):
+                cursor.execute(f"DROP USER IF EXISTS '{tenant_user}'@'{host}'")
+            cursor.execute("FLUSH PRIVILEGES")
+
+
+def test_protected_deletion_response_uses_static_allowlist_fallback():
+    from mittab.apps.tab.admin import ProtectedAdminChange, _protected_deletion_response
+
+    unknown = _protected_deletion_response(ProtectedAdminChange("internal stack secret"), 409)
+    assert unknown.status_code == 409
+    assert unknown.content == b"This change cannot be completed."
+    known = _protected_deletion_response(ProtectedAdminChange("Confirm the deletion first."), 400)
+    assert known.status_code == 400
+    assert known.content == b"Confirm the deletion first."
 

@@ -238,7 +238,9 @@ jobs:
             DJANGO_SETTINGS_MODULE=mittab.settings uv run --frozen python -m rust.tabulation.compare_with_django
             cargo build --locked --manifest-path "$manifest" -p mittab-server
             ./node_modules/.bin/webpack --config webpack.config.js --mode production
-            MITTAB_FAKE_WEBPACK_LOADER=1 uv run --frozen pytest rust/server/test_django_parity.py
+            MITTAB_FAKE_WEBPACK_LOADER=1 uv run --frozen pytest --cov=mittab --cov-report xml:cov-parity.xml rust/server/test_django_parity.py
+      - codecov/upload:
+          file: ./cov-parity.xml
   docs:
     docker:
       - image: cimg/python:3.10.16

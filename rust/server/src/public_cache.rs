@@ -310,8 +310,8 @@ impl Page {
             // largest outround in each division, independent of pairing details.
             inputs.push("EXISTS(SELECT 1 FROM tab_round)");
             inputs.push(
-                "(SELECT JSON_ARRAY(MAX(CASE WHEN type_of_round = 0 THEN num_teams END),
-                                             MAX(CASE WHEN type_of_round = 1 THEN num_teams END))
+                "(SELECT UNHEX(SHA2(JSON_ARRAY(MAX(CASE WHEN type_of_round = 0 THEN num_teams END),
+                                               MAX(CASE WHEN type_of_round = 1 THEN num_teams END)), 256))
                           FROM tab_outround)",
             );
         }
