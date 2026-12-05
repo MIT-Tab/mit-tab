@@ -65,6 +65,7 @@ if [ "$django" = 1 ]; then
 else
   cargo build --locked --manifest-path rust/Cargo.toml -p mittab-server >>"$setup_log" 2>&1 || fail "$setup_log"
   server_bin="${CARGO_TARGET_DIR:-$MT_ROOT/rust/target}/debug/mittab-server"
+  "$server_bin" init >>"$setup_log" 2>&1 || fail "$setup_log"
   ./node_modules/.bin/webpack --config webpack.config.js --mode development >>"$setup_log" 2>&1 || fail "$setup_log"
   admin_static="$(uv run python -c 'from pathlib import Path; from django.contrib import admin; print(Path(admin.__file__).parent / "static" / "admin")')" || fail "$setup_log"
   static_root="$MT_STATE/static"
