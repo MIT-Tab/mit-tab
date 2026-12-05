@@ -30,8 +30,10 @@ mod checkin_data;
 mod checklist;
 mod codes;
 mod config;
+mod db_locks;
 mod dev_fixture;
 mod diagnostics;
+mod domain;
 mod elimination_seeds;
 mod email;
 mod email_admin;
@@ -40,6 +42,7 @@ mod entity_store;
 mod home;
 mod homepage_admin;
 mod html;
+mod http_support;
 mod judge_assignment;
 mod judge_portal;
 mod judge_report;
@@ -115,16 +118,12 @@ mod tournament_setup;
 
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
-use axum::{
-    Router,
-    http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
-};
+use axum::{Router, http::StatusCode, response::Response, routing::get};
 use sqlx::MySqlPool;
 use tokio::net::TcpListener;
 
 use crate::config::Config;
+pub(crate) use crate::http_support::{private, unavailable};
 
 #[derive(Clone)]
 struct App {
@@ -632,22 +631,6 @@ fn router(app: App) -> Router {
         .fallback(administration::fallback)
         .layer(axum::middleware::from_fn(telemetry::request))
         .with_state(app)
-}
-
-fn private(response: impl IntoResponse) -> Response {
-    let mut response = response.into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
-    response
-}
-
-fn unavailable() -> Response {
-    private((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Unable to complete this request.",
-    ))
 }
 
 #[cfg(test)]

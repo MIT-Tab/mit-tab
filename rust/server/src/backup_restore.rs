@@ -17,7 +17,8 @@ pub enum RestoreError {
 }
 
 impl From<sqlx::Error> for RestoreError {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        crate::http_support::log_internal_error("backup_restore", &error);
         Self::Database
     }
 }

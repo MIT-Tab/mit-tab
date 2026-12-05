@@ -290,10 +290,13 @@ pub async fn render(
 }
 
 fn loser(snapshot: &Snapshot) -> Option<i32> {
-    match snapshot.victor {
-        Some(1 | 3) => snapshot.opp_team.as_ref().map(|team| team.id),
-        Some(2 | 4) => snapshot.gov_team.as_ref().map(|team| team.id),
-        _ => None,
+    let victor = crate::domain::Victor::from_db(snapshot.victor?);
+    if victor.gov_won() {
+        snapshot.opp_team.as_ref().map(|team| team.id)
+    } else if victor.opp_won() {
+        snapshot.gov_team.as_ref().map(|team| team.id)
+    } else {
+        None
     }
 }
 

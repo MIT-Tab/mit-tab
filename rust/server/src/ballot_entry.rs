@@ -733,7 +733,7 @@ async fn submit(
         Err(error) => return *error,
     };
     if !login::valid_csrf(&headers, fields.get("csrfmiddlewaretoken")) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     staff_response(app, actor, &headers, &uri, id, count, Some(fields)).await
 }

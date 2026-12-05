@@ -237,7 +237,7 @@ pub async fn save(
         &headers,
         fields.get("csrfmiddlewaretoken").map_or("", String::as_str),
     ) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     let Ok(data) = Data::load(&app).await else {
         return unavailable();

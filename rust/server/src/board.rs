@@ -29,7 +29,8 @@ pub enum BoardError {
 }
 
 impl From<sqlx::Error> for BoardError {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        crate::http_support::log_internal_error("board", &error);
         Self::Storage
     }
 }
@@ -54,7 +55,7 @@ pub fn csrf_valid(headers: &HeaderMap, token: &str) -> bool {
 }
 
 pub fn csrf_error() -> Response {
-    private((StatusCode::FORBIDDEN, "CSRF verification failed."))
+    crate::http_support::csrf_failed()
 }
 
 pub async fn lock_board(db: &mut MySqlConnection, actor: Actor) -> Result<i32, BoardError> {
@@ -64,8 +65,7 @@ pub async fn lock_board(db: &mut MySqlConnection, actor: Actor) -> Result<i32, B
     else {
         return Err(BoardError::Closed);
     };
-    sqlx::query("SELECT id FROM tab_tabsettings WHERE `key` IN ('tot_rounds','cur_round') ORDER BY id FOR UPDATE")
-        .fetch_all(&mut *db).await?;
+    crate::db_locks::lock_tournament_gate(db).await?;
     let member = sqlx::query_scalar::<_, i64>(
         "SELECT EXISTS(SELECT 1 FROM auth_user u
               JOIN auth_user_groups ug ON ug.user_id = u.id JOIN auth_group g ON g.id = ug.group_id

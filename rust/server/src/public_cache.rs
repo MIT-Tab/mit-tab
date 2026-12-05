@@ -743,7 +743,10 @@ pub async fn render(
 ) -> Response {
     render_response(app, actor, page, None, load)
         .await
-        .unwrap_or_else(|_| unavailable())
+        .unwrap_or_else(|error| {
+            crate::http_support::log_internal_error("public_cache::render", &error);
+            unavailable()
+        })
 }
 
 pub async fn home(
@@ -754,7 +757,10 @@ pub async fn home(
 ) -> Response {
     render_response(app, actor, Page::Home, legacy_logo_href, load)
         .await
-        .unwrap_or_else(|_| unavailable())
+        .unwrap_or_else(|error| {
+            crate::http_support::log_internal_error("public_cache::home", &error);
+            unavailable()
+        })
 }
 
 pub async fn live_results(
@@ -763,7 +769,10 @@ pub async fn live_results(
 ) -> Response {
     render_response(app, Actor::Anonymous, Page::LiveResults, None, load)
         .await
-        .unwrap_or_else(|_| unavailable())
+        .unwrap_or_else(|error| {
+            crate::http_support::log_internal_error("public_cache::live_results", &error);
+            unavailable()
+        })
 }
 
 async fn load_coalesced_version(app: &App, page: Page) -> Option<Vec<u8>> {

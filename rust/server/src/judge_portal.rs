@@ -83,7 +83,7 @@ fn csrf_valid(headers: &HeaderMap, form: &Submitted) -> bool {
 }
 
 fn csrf_error() -> Response {
-    private((StatusCode::FORBIDDEN, "CSRF verification failed."))
+    crate::http_support::csrf_failed()
 }
 
 pub async fn search(
@@ -369,7 +369,8 @@ enum PortalError {
 }
 
 impl From<sqlx::Error> for PortalError {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        crate::http_support::log_internal_error("judge_portal", &error);
         Self::Storage
     }
 }

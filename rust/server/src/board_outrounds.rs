@@ -194,10 +194,13 @@ pub(super) fn teams(snapshot: &Snapshot) -> [i32; 2] {
 
 pub(super) fn winner_loser(snapshot: &Snapshot) -> Option<(i32, i32)> {
     let [gov, opp] = teams(snapshot);
-    match snapshot.victor {
-        Some(1 | 3) => Some((gov, opp)),
-        Some(2 | 4) => Some((opp, gov)),
-        _ => None,
+    let victor = crate::domain::Victor::from_db(snapshot.victor?);
+    if victor.gov_won() {
+        Some((gov, opp))
+    } else if victor.opp_won() {
+        Some((opp, gov))
+    } else {
+        None
     }
 }
 

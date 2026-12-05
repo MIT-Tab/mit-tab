@@ -437,7 +437,7 @@ pub async fn save(
         &headers,
         form.get("csrfmiddlewaretoken").map_or("", String::as_str),
     ) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     let result = async {
         let mut db = app.db.begin().await?;
@@ -498,7 +498,7 @@ pub async fn viewed(
     Form(form): Form<Viewed>,
 ) -> Response {
     if !login::valid_csrf(&headers, &form.csrfmiddlewaretoken) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     if !categories().any(|category| category == form.category) {
         return private((StatusCode::BAD_REQUEST, "Unknown settings category."));

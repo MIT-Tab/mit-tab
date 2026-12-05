@@ -409,5 +409,5 @@ async fn update(
 }
 
 fn missing() -> Response {
-    private((StatusCode::NOT_FOUND, "Public change log entry not found."))
+    crate::http_support::not_found("Public change log entry not found.")
 }

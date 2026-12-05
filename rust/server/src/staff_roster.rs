@@ -738,5 +738,5 @@ async fn delete_entry(
 }
 
 fn missing() -> Response {
-    private((StatusCode::NOT_FOUND, "Roster entry not found."))
+    crate::http_support::not_found("Roster entry not found.")
 }

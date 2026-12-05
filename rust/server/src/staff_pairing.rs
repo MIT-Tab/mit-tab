@@ -94,7 +94,8 @@ pub enum ChangeError {
 }
 
 impl From<sqlx::Error> for ChangeError {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        crate::http_support::log_internal_error("staff_pairing", &error);
         Self::Storage
     }
 }
@@ -404,7 +405,7 @@ async fn change(
         return access::access_denied();
     };
     if !login::valid_csrf(headers, &form.csrfmiddlewaretoken) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     match apply(app, actor, headers, form.round, trigger).await {
         Ok(()) if matches!(trigger, Trigger::Pair) => {
@@ -588,25 +589,18 @@ async fn apply(
 }
 
 pub async fn lock_round(db: &mut MySqlConnection) -> Result<i32, sqlx::Error> {
-    lock_round_if_configured(db)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)
+    crate::db_locks::lock_round(db).await
 }
 
 pub async fn lock_round_if_configured(
     db: &mut MySqlConnection,
 ) -> Result<Option<i32>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM tab_tabsettings WHERE `key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE",
-    )
-    .fetch_optional(db)
-    .await
+    crate::db_locks::lock_round_if_configured(db).await
 }
 
 async fn write_release(db: &mut MySqlConnection, released: bool) -> Result<(), sqlx::Error> {
-    let id = sqlx::query_scalar::<_, i32>(
-        "SELECT id FROM tab_tabsettings WHERE `key` = 'pairing_released' ORDER BY id LIMIT 1 FOR UPDATE",
-    ).fetch_optional(&mut *db).await?;
+    let id = crate::db_locks::lock_setting(&mut *db, crate::domain::setting_key::PAIRING_RELEASED)
+        .await?;
     match id {
         Some(id) => {
             sqlx::query("UPDATE tab_tabsettings SET value = ?, value_string = NULL WHERE id = ?")
@@ -723,7 +717,7 @@ pub async fn release(
         .and_then(|token| token.to_str().ok())
         .unwrap_or(&form.csrfmiddlewaretoken);
     if !login::valid_csrf(&headers, token) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     let result = async {
         let mut db = app.db.begin().await?;

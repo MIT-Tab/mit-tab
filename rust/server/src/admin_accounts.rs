@@ -152,7 +152,7 @@ impl From<sqlx::Error> for Error {
 }
 
 fn missing() -> Response {
-    private((StatusCode::NOT_FOUND, "Account or group not found."))
+    crate::http_support::not_found("Account or group not found.")
 }
 
 async fn submit(

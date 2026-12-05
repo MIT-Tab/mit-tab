@@ -441,7 +441,7 @@ pub async fn update(
             .map_or("", |(_, value)| value.as_ref())
     };
     if !login::valid_csrf(&headers, value("csrfmiddlewaretoken")) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     let action = value("action");
     let Some(entity) = Entity::parse(value("entity_type")) else {

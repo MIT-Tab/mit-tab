@@ -515,7 +515,8 @@ enum UpdateError {
 }
 
 impl From<sqlx::Error> for UpdateError {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        crate::http_support::log_internal_error("team_portal", &error);
         Self::Storage
     }
 }

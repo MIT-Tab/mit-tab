@@ -1044,5 +1044,5 @@ pub async fn remove(
 }
 
 fn missing() -> Response {
-    private((StatusCode::NOT_FOUND, "Scratch entry not found."))
+    crate::http_support::not_found("Scratch entry not found.")
 }

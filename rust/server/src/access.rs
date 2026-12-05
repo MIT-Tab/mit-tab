@@ -59,6 +59,34 @@ pub async fn public_api(State(app): State<App>, request: Request, next: Next) ->
     }
 }
 
+/// Public GET/HEAD paths that APDA Board members may read once board access opens.
+/// Single source of truth for board public-route allowlisting.
+pub const BOARD_PUBLIC_GET_ROUTES: &[&str] = &[
+    "/",
+    "/public/",
+    "/favicon.ico",
+    "/tournament-logo/",
+    "/public/motions/",
+    "/dynamic-media/jsi18n/",
+    "/public/pairings/",
+    "/public/missing-ballots/",
+    "/public/team-rankings/",
+    "/public/speaker-rankings/",
+    "/public/ballots/",
+    "/public/outrounds/0/",
+    "/public/outrounds/1/",
+    "/public/teams/",
+    "/public/judges/",
+    "/public/teams/expected-records/",
+    "/403/",
+    "/404/",
+    "/500/",
+];
+
+pub fn board_public_route_allowed(method: &Method, path: &str) -> bool {
+    matches!(method, &Method::GET | &Method::HEAD) && BOARD_PUBLIC_GET_ROUTES.contains(&path)
+}
+
 pub async fn public_tournament(
     State(app): State<App>,
     mut request: Request,
@@ -78,29 +106,7 @@ pub async fn public_tournament(
         if !open {
             return board_closed();
         }
-        let read = matches!(request.method(), &Method::GET | &Method::HEAD);
-        let allowed = matches!(
-            request.uri().path(),
-            "/" | "/public/"
-                | "/favicon.ico"
-                | "/tournament-logo/"
-                | "/public/motions/"
-                | "/dynamic-media/jsi18n/"
-                | "/public/pairings/"
-                | "/public/missing-ballots/"
-                | "/public/team-rankings/"
-                | "/public/speaker-rankings/"
-                | "/public/ballots/"
-                | "/public/outrounds/0/"
-                | "/public/outrounds/1/"
-                | "/public/teams/"
-                | "/public/judges/"
-                | "/public/teams/expected-records/"
-                | "/403/"
-                | "/404/"
-                | "/500/"
-        );
-        if !read || !allowed {
+        if !board_public_route_allowed(request.method(), request.uri().path()) {
             return board_denied(&app, request.headers());
         }
         request.extensions_mut().insert(actor);
@@ -746,4 +752,32 @@ pub async fn staff_or_board(State(app): State<App>, mut request: Request, next: 
         return access_denied();
     }
     staff_settings(State(app), request, next).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_public_allowlist_forbids_mutations_and_restricted_paths() {
+        for path in BOARD_PUBLIC_GET_ROUTES {
+            assert!(board_public_route_allowed(&Method::GET, path));
+            assert!(board_public_route_allowed(&Method::HEAD, path));
+            assert!(!board_public_route_allowed(&Method::POST, path));
+            assert!(!board_public_route_allowed(&Method::DELETE, path));
+        }
+        for forbidden in [
+            "/admin/",
+            "/backup/",
+            "/backup/download/x/",
+            "/team-portal/",
+            "/judge-portal/",
+            "/public/login/",
+            "/public/tab-cards/",
+            "/public/outrounds/2/",
+            "/api/live-results",
+        ] {
+            assert!(!board_public_route_allowed(&Method::GET, forbidden));
+        }
+    }
 }

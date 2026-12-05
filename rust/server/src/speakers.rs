@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use axum::{Json, extract::State, http::StatusCode, response::Response};
 use chrono::Utc;
 use mittab_tabulation::{
-    ballots::{Ballot, Outcome, Round, ScoringPolicy, TeamAttendance},
+    ballots::{Ballot, Round, ScoringPolicy, TeamAttendance},
     rankings::{Score, Stat},
     standings::{Speaker, speaker_standings},
 };
@@ -156,15 +156,7 @@ pub async fn ordered_speaker_rows(
     .await?
     .into_iter()
     .map(|(id, number, gov, opp, victor)| {
-        let outcome = match victor {
-            1 => Outcome::Government,
-            2 => Outcome::Opposition,
-            3 => Outcome::GovernmentByForfeit,
-            4 => Outcome::OppositionByForfeit,
-            5 => Outcome::BothLose,
-            6 => Outcome::BothWin,
-            _ => Outcome::Pending,
-        };
+        let outcome = crate::domain::Victor::from_db(victor).to_outcome();
         (
             id,
             Round {

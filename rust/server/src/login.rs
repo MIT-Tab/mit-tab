@@ -408,7 +408,7 @@ pub fn valid_csrf_token(value: &str) -> bool {
 }
 
 pub fn csrf_error() -> Response {
-    private((StatusCode::FORBIDDEN, "CSRF verification failed."))
+    crate::http_support::csrf_failed()
 }
 
 fn same_origin(headers: &HeaderMap, secure: bool) -> bool {

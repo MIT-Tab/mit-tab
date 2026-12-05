@@ -1,9 +1,7 @@
 use std::{collections::HashMap, future::poll_fn};
 
 use mittab_tabulation::{
-    ballots::{
-        Ballot, Outcome, Round, RoundFilter, ScoringPolicy, TeamAttendance, TeamId, speaker_points,
-    },
+    ballots::{Ballot, Round, RoundFilter, ScoringPolicy, TeamAttendance, TeamId, speaker_points},
     pairing::{PairingTeam, SideHistory},
     prelim::{Entrant, PairingPlan, Policy, plan_prelim},
     rankings::{Score, Stat},
@@ -75,6 +73,28 @@ fn parse_score(value: &str) -> Result<f64, sqlx::Error> {
         .map_err(|_| sqlx::Error::Protocol("Invalid round statistic".into()))
 }
 
+struct RoundRow {
+    id: i32,
+    round_number: i32,
+    gov_team_id: i32,
+    opp_team_id: i32,
+    victor: i32,
+    pullup: i32,
+}
+
+impl<'r> FromRow<'r, sqlx::mysql::MySqlRow> for RoundRow {
+    fn from_row(row: &'r sqlx::mysql::MySqlRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get(0)?,
+            round_number: row.try_get(1)?,
+            gov_team_id: row.try_get(2)?,
+            opp_team_id: row.try_get(3)?,
+            victor: row.try_get(4)?,
+            pullup: row.try_get(5)?,
+        })
+    }
+}
+
 #[derive(Default)]
 struct TournamentRows {
     teams: Vec<TeamRow>,
@@ -82,7 +102,7 @@ struct TournamentRows {
     no_shows: HashMap<TeamId, Vec<i32>>,
     speakers: Vec<SpeakerRow>,
     memberships: Vec<(i32, i32)>,
-    rounds: Vec<(i32, i32, i32, i32, i32, i32)>,
+    rounds: Vec<RoundRow>,
     outrounds: Vec<(i32, i32)>,
     scores: Vec<ScoreRow>,
 }
@@ -181,15 +201,19 @@ impl TournamentData {
         let mut rounds = Vec::new();
         let mut history: HashMap<TeamId, TeamHistory> = HashMap::new();
         let mut round_positions = HashMap::new();
-        for (id, number, gov, opp, victor, pullup) in round_rows {
-            let government = i64::from(gov);
-            let opposition = i64::from(opp);
+        for row in round_rows {
+            let id = row.id;
+            let number = row.round_number;
+            let government = i64::from(row.gov_team_id);
+            let opposition = i64::from(row.opp_team_id);
+            let victor = crate::domain::Victor::from_db(row.victor);
+            let pullup = row.pullup;
             {
                 let government_history = history.entry(government).or_default();
                 government_history.government += 1;
                 government_history.pullups += usize::from(pullup == 1);
                 government_history.faced_pullup |= pullup == 2;
-                government_history.forfeit_wins += usize::from(matches!(victor, 3 | 6));
+                government_history.forfeit_wins += usize::from(victor.gov_forfeit_win());
                 government_history.opponents.push(opposition);
             }
             {
@@ -197,18 +221,10 @@ impl TournamentData {
                 opposition_history.opposition += 1;
                 opposition_history.pullups += usize::from(pullup == 2);
                 opposition_history.faced_pullup |= pullup == 1;
-                opposition_history.forfeit_wins += usize::from(matches!(victor, 4 | 6));
+                opposition_history.forfeit_wins += usize::from(victor.opp_forfeit_win());
                 opposition_history.opponents.push(government);
             }
-            let outcome = match victor {
-                1 => Outcome::Government,
-                2 => Outcome::Opposition,
-                3 => Outcome::GovernmentByForfeit,
-                4 => Outcome::OppositionByForfeit,
-                5 => Outcome::BothLose,
-                6 => Outcome::BothWin,
-                _ => Outcome::Pending,
-            };
+            let outcome = victor.to_outcome();
             round_positions.insert(id, rounds.len());
             rounds.push(Round {
                 id: i64::from(id),

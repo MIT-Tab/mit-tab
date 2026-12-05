@@ -18,7 +18,7 @@ use sqlx::MySqlConnection;
 use crate::{
     App, access, legacy_html,
     legacy_session::Actor,
-    login, private,
+    login,
     public_cache::{self, Page},
     settings::Settings,
     speakers,
@@ -174,7 +174,7 @@ pub async fn update(
 ) -> Response {
     let value = |field: &str| form.get(field).map_or("", |value| value.trim());
     if !login::valid_csrf(&headers, value("csrfmiddlewaretoken")) {
-        return private((StatusCode::FORBIDDEN, "CSRF verification failed."));
+        return crate::http_support::csrf_failed();
     }
     let result = async {
         let mut db = app.db.begin().await?;

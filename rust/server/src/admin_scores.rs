@@ -752,5 +752,5 @@ async fn delete(
 }
 
 fn missing() -> Response {
-    private((StatusCode::NOT_FOUND, "Administration page not found."))
+    crate::http_support::not_found("Administration page not found.")
 }

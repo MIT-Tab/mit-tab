@@ -276,7 +276,8 @@ pub enum Error {
 }
 
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        crate::http_support::log_internal_error("registration_store", &error);
         Self::Database
     }
 }
