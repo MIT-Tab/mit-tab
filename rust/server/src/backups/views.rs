@@ -295,7 +295,7 @@ async fn create(
     };
     match app
         .backups
-        .create(name, 0, &round, fields.flag("include_scratches"))
+        .create_with_pool(&app.db, name, 0, &round, fields.flag("include_scratches"))
         .await
     {
         Ok(_) => access::found(format!("{LIST}?saved=1")),

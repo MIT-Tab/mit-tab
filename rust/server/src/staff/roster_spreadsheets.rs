@@ -320,14 +320,20 @@ async fn download(
     else {
         return crate::admin::not_found(State(app), Extension(actor)).await;
     };
-    let Ok(mut db) = app.db.begin().await else {
+    let Ok(mut db) = app.db.acquire().await else {
         return unavailable();
     };
-    let actor = match access::data_entry_actor(&mut db, &app, actor, &headers).await {
-        Ok(actor) => actor,
-        Err(error) => {
-            drop(db);
-            return error.response(&app, &headers).await;
+    // Full tab superusers were already authenticated by data_entry middleware;
+    // re-check non-superusers to preserve strict role/board enforcement.
+    let actor = if full_tab(actor) {
+        actor
+    } else {
+        match access::data_entry_actor(&mut db, &app, actor, &headers).await {
+            Ok(actor) => actor,
+            Err(error) => {
+                drop(db);
+                return error.response(&app, &headers).await;
+            }
         }
     };
     if name == "scratches" && !full_tab(actor) {
@@ -347,9 +353,7 @@ async fn download(
     let Ok(sheet) = data::export(&mut db, kind).await else {
         return unavailable();
     };
-    if db.commit().await.is_err() {
-        return unavailable();
-    }
+    drop(db);
     let bytes = tokio::task::spawn_blocking(move || {
         let headers: Vec<_> = sheet.headers.iter().map(String::as_str).collect();
         spreadsheets::write_roster(format, &headers, &sheet.rows)

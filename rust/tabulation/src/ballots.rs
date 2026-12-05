@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 pub type TeamId = i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,23 +98,120 @@ pub fn speaker_points(
         return None;
     }
 
-    let mut by_round = BTreeMap::<i32, Vec<Ballot<'_>>>::new();
+    // Group ballots by round number without allocating a BTreeMap node per round.
+    // A typical tournament has 5-8 rounds, so a tiny flat Vec is much faster and
+    // preserves identical grouping and order for all round numbers.
+    let mut groups: Vec<(i32, usize, usize)> = Vec::new();
+    let mut ordered: Vec<Ballot<'_>> = Vec::new();
+    let mut single_slot: [Option<Ballot<'_>>; 16] = [None; 16];
+    let mut fast_path = true;
     for &ballot in ballots {
-        by_round
-            .entry(ballot.round.number)
-            .or_default()
-            .push(ballot);
+        let num = ballot.round.number;
+        if (1..=16).contains(&num) {
+            let slot = &mut single_slot[(num - 1) as usize];
+            if slot.is_none() {
+                *slot = Some(ballot);
+                continue;
+            }
+        }
+        fast_path = false;
+        break;
     }
 
-    // Historical standings use the same averages as current standings.
     let team_id = team.map(|team| team.id);
-    let averages = real_ballot_averages(&by_round, team_id, policy.current_round);
-    let mut points = SpeakerPoints::default();
     let end = filter
         .through
         .unwrap_or(policy.current_round.saturating_sub(1));
+
+    if fast_path {
+        let mut speaks_sum = 0.0;
+        let mut ranks_sum = 0.0;
+        let mut count = 0_i32;
+        for (idx, slot) in single_slot.iter().enumerate() {
+            let number = (idx + 1) as i32;
+            if number < policy.current_round
+                && let Some(ballot) = slot
+                && ballot.round.forfeit(team_id).is_none()
+            {
+                speaks_sum += ballot.speaks;
+                ranks_sum += ballot.ranks;
+                count += 1;
+            }
+        }
+        let averages = if count == 0 {
+            (0.0, 0.0)
+        } else {
+            (speaks_sum / f64::from(count), ranks_sum / f64::from(count))
+        };
+        let cap = end.max(0) as usize;
+        let mut points = SpeakerPoints {
+            speaks: Vec::with_capacity(cap),
+            ranks: Vec::with_capacity(cap),
+        };
+        for number in 1..=end {
+            let entry = if (1..=16).contains(&number) && filter.includes(number) {
+                single_slot[(number - 1) as usize]
+            } else {
+                None
+            };
+            if let Some(ballot) = entry {
+                let forfeit = ballot.round.forfeit(team_id);
+                match forfeit {
+                    Some(true) => {
+                        points.ranks.push(averages.1);
+                        points.speaks.push(averages.0);
+                    }
+                    Some(false) => {
+                        points.ranks.push(3.5);
+                        points.speaks.push(0.0);
+                    }
+                    None => {
+                        points.ranks.push(ballot.ranks);
+                        points.speaks.push(ballot.speaks);
+                    }
+                }
+                continue;
+            }
+            push_missing_round(&mut points, team, number, policy, averages);
+        }
+        return Some(points);
+    }
+
+    // General path (multiple ballots in one round or round numbers outside 1..=16).
+    ordered.extend_from_slice(ballots);
+    ordered.sort_by_key(|ballot| ballot.round.number);
+    let mut start = 0;
+    while start < ordered.len() {
+        let num = ordered[start].round.number;
+        let mut stop = start + 1;
+        while stop < ordered.len() && ordered[stop].round.number == num {
+            stop += 1;
+        }
+        groups.push((num, start, stop));
+        start = stop;
+    }
+
+    // Historical standings use the same averages as current standings.
+    let averages = real_ballot_averages(&groups, &ordered, team_id, policy.current_round);
+    let cap = end.max(0) as usize;
+    let mut points = SpeakerPoints {
+        speaks: Vec::with_capacity(cap),
+        ranks: Vec::with_capacity(cap),
+    };
+    let mut speaks_scratch: Vec<Ballot<'_>> = Vec::new();
     for number in 1..=end {
-        if let Some(entries) = by_round.get(&number).filter(|_| filter.includes(number)) {
+        let found = if filter.includes(number) {
+            groups
+                .binary_search_by_key(&number, |&(n, _, _)| n)
+                .ok()
+                .map(|idx| {
+                    let (_, s, e) = groups[idx];
+                    &ordered[s..e]
+                })
+        } else {
+            None
+        };
+        if let Some(entries) = found {
             let first = entries[0].round;
             let forfeit = first.forfeit(team_id);
             append_metric(
@@ -130,20 +225,21 @@ pub fn speaker_points(
 
             // Legacy imports can contain ballots for two distinct debates in
             // a round. Speaks use the highest entry, while ranks use all entries.
-            let mut speaks = entries.clone();
-            speaks.sort_by(|left, right| {
+            speaks_scratch.clear();
+            speaks_scratch.extend_from_slice(entries);
+            speaks_scratch.sort_by(|left, right| {
                 right
                     .speaks
                     .partial_cmp(&left.speaks)
                     .expect("finite speaks")
             });
-            let best = speaks[0].round;
-            if speaks.iter().any(|entry| entry.round.id != best.id) {
-                speaks.truncate(1);
+            let best = speaks_scratch[0].round;
+            if speaks_scratch.iter().any(|entry| entry.round.id != best.id) {
+                speaks_scratch.truncate(1);
             }
             append_metric(
                 &mut points.speaks,
-                speaks.iter().map(|entry| entry.speaks),
+                speaks_scratch.iter().map(|entry| entry.speaks),
                 best.forfeit(team_id),
                 averages.0,
                 0.0,
@@ -152,43 +248,53 @@ pub fn speaker_points(
             continue;
         }
 
-        match team {
-            None => {
-                points.speaks.push(0.0);
-                points.ranks.push(0.0);
-            }
-            Some(team) => {
-                let no_show = team.no_shows.contains(&number);
-                if team.byes.contains(&number) || (no_show && number <= policy.lenient_late_through)
-                {
-                    points.speaks.push(averages.0);
-                    points.ranks.push(averages.1);
-                } else if no_show {
-                    points.speaks.push(0.0);
-                    points.ranks.push(3.5);
-                }
-            }
-        }
+        push_missing_round(&mut points, team, number, policy, averages);
     }
 
     Some(points)
 }
 
+fn push_missing_round(
+    points: &mut SpeakerPoints,
+    team: Option<&TeamAttendance<'_>>,
+    number: i32,
+    policy: ScoringPolicy,
+    averages: (f64, f64),
+) {
+    match team {
+        None => {
+            points.speaks.push(0.0);
+            points.ranks.push(0.0);
+        }
+        Some(team) => {
+            let no_show = team.no_shows.contains(&number);
+            if team.byes.contains(&number) || (no_show && number <= policy.lenient_late_through) {
+                points.speaks.push(averages.0);
+                points.ranks.push(averages.1);
+            } else if no_show {
+                points.speaks.push(0.0);
+                points.ranks.push(3.5);
+            }
+        }
+    }
+}
+
 fn real_ballot_averages(
-    by_round: &BTreeMap<i32, Vec<Ballot<'_>>>,
+    groups: &[(i32, usize, usize)],
+    ordered: &[Ballot<'_>],
     team: Option<TeamId>,
     current_round: i32,
 ) -> (f64, f64) {
-    let rounds = by_round.iter().filter(|(number, entries)| {
-        **number >= 1 && **number < current_round && entries[0].round.forfeit(team).is_none()
-    });
     let mut speaks = 0.0;
     let mut ranks = 0.0;
     let mut count = 0;
-    for (_, entries) in rounds {
-        speaks += mean(entries.iter().map(|entry| entry.speaks));
-        ranks += mean(entries.iter().map(|entry| entry.ranks));
-        count += 1;
+    for &(number, start, stop) in groups {
+        let entries = &ordered[start..stop];
+        if number >= 1 && number < current_round && entries[0].round.forfeit(team).is_none() {
+            speaks += mean(entries.iter().map(|entry| entry.speaks));
+            ranks += mean(entries.iter().map(|entry| entry.ranks));
+            count += 1;
+        }
     }
     if count == 0 {
         (0.0, 0.0)

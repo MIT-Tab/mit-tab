@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    future::poll_fn,
+};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::{
@@ -14,7 +17,7 @@ use mittab_tabulation::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::MySqlConnection;
+use sqlx::{AssertSqlSafe, Either, FromRow, MySql, MySqlConnection, QueryBuilder};
 
 use crate::{
     App,
@@ -299,37 +302,50 @@ pub async fn seed_break(
         ));
     }
     let chosen: HashSet<_> = varsity.iter().copied().collect();
-    let novice = standings
+    let novice: Vec<_> = standings
         .iter()
         .filter(|entry| team_rows[&entry.id].2 && !chosen.contains(&entry.id))
         .take(novs as usize)
         .map(|entry| entry.id)
         .collect();
+    let mut to_insert: Vec<(i32, i32, i64)> = Vec::with_capacity(varsity.len() + novice.len());
     for (division, selection) in [(0, varsity), (1, novice)] {
         for (position, team) in selection.into_iter().enumerate() {
-            let seed = position as i32 + 1;
-            let id = sqlx::query(
-                "INSERT INTO tab_breakingteam
-                    (seed, effective_seed, type_of_team, team_id) VALUES (?, ?, ?, ?)",
-            )
-            .bind(seed)
-            .bind(seed)
-            .bind(division)
-            .bind(team)
-            .execute(&mut *db)
-            .await?
-            .last_insert_id() as i32;
-            board_snapshot::record(
-                db,
-                "breakingteam",
-                id,
-                user,
-                team_rows[&team].0.clone(),
-                json!({"seed": seed, "division": division, "team": team}),
-                true,
-            )
-            .await?;
+            to_insert.push((position as i32 + 1, division, team));
         }
+    }
+    if !to_insert.is_empty() {
+        let mut insert = QueryBuilder::<MySql>::new(
+            "INSERT INTO tab_breakingteam (seed, effective_seed, type_of_team, team_id) ",
+        );
+        insert.push_values(&to_insert, |mut values, &(seed, division, team)| {
+            values
+                .push_bind(seed)
+                .push_bind(seed)
+                .push_bind(division)
+                .push_bind(team);
+        });
+        let result = insert.build().execute(&mut *db).await?;
+        let first_id = result.last_insert_id();
+        let inserted: Vec<(i32, i32, i32, i32)> = sqlx::query_as(
+            "SELECT id, seed, type_of_team, team_id FROM tab_breakingteam WHERE id >= ? ORDER BY id",
+        )
+        .bind(first_id)
+        .fetch_all(&mut *db)
+        .await?;
+        let mut audit_entries = Vec::with_capacity(inserted.len());
+        for (id, seed, division, team) in inserted {
+            let team64 = i64::from(team);
+            audit_entries.push((
+                id,
+                "create",
+                team_rows
+                    .get(&team64)
+                    .map_or_else(String::new, |(name, _, _)| name.clone()),
+                json!({"seed": seed, "division": division, "team": team64}).to_string(),
+            ));
+        }
+        board_snapshot::record_many(db, "breakingteam", user, &audit_entries).await?;
     }
     Ok(())
 }
@@ -532,6 +548,85 @@ async fn pair_next(app: &App, actor: Actor, division: i32) -> Result<(), BoardEr
     board_snapshot::audit_pairings(&mut db, &before, &after, user, "board pairing").await?;
     db.commit().await?;
     Ok(())
+}
+
+pub async fn sides_many(
+    db: &mut MySqlConnection,
+    pairs: &[(i32, i32)],
+    sidelock: bool,
+) -> Result<Vec<(i32, i32, bool)>, BoardError> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut team_ids: Vec<i32> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    team_ids.sort_unstable();
+    team_ids.dedup();
+    let id_list = team_ids
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let batch_sql = format!(
+        "SELECT gov_team_id, opp_team_id FROM tab_round
+         WHERE gov_team_id IN ({id_list}) AND opp_team_id IN ({id_list});
+         SELECT gov_team_id, COUNT(*) FROM tab_round
+         WHERE gov_team_id IN ({id_list}) GROUP BY gov_team_id;
+         SELECT gov_team_id, COUNT(*) FROM tab_outround
+         WHERE gov_team_id IN ({id_list}) GROUP BY gov_team_id;"
+    );
+    let mut prior_meetings: HashSet<(i32, i32)> = HashSet::new();
+    let mut gov_counts: HashMap<i32, i64> = HashMap::with_capacity(team_ids.len());
+    {
+        let mut stream = sqlx::raw_sql(AssertSqlSafe(batch_sql)).fetch_many(db);
+        let mut set = 0usize;
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let Either::Right(row) = item? else {
+                set += 1;
+                continue;
+            };
+            match set {
+                0 => {
+                    let pair: (i32, i32) = FromRow::from_row(&row)?;
+                    prior_meetings.insert(pair);
+                }
+                1 | 2 => {
+                    let (team, count): (i32, i64) = FromRow::from_row(&row)?;
+                    *gov_counts.entry(team).or_default() += count;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut results = Vec::with_capacity(pairs.len());
+    for &(first, second) in pairs {
+        if sidelock {
+            if prior_meetings.contains(&(first, second)) {
+                results.push((second, first, true));
+                continue;
+            }
+            if prior_meetings.contains(&(second, first)) {
+                results.push((first, second, true));
+                continue;
+            }
+        }
+        let a = gov_counts.get(&first).copied().unwrap_or(0);
+        let b = gov_counts.get(&second).copied().unwrap_or(0);
+        let first_gov = if a == b {
+            let mut random = [0; 1];
+            SystemRandom::new()
+                .fill(&mut random)
+                .map_err(|_| BoardError::Storage)?;
+            random[0].is_multiple_of(2)
+        } else {
+            a < b
+        };
+        if first_gov {
+            results.push((first, second, false));
+        } else {
+            results.push((second, first, false));
+        }
+    }
+    Ok(results)
 }
 
 pub async fn sides(

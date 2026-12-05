@@ -12,7 +12,7 @@ use mittab_tabulation::{
     prelim::Policy,
 };
 use serde::Deserialize;
-use sqlx::{MySql, MySqlConnection, QueryBuilder};
+use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
 use tokio::sync::Semaphore;
 
 static TABULATION_CPU_LIMIT: LazyLock<Arc<Semaphore>> =
@@ -140,29 +140,31 @@ async fn readiness(
     settings: &Settings,
     round: i32,
 ) -> Result<Readiness, ChangeError> {
-    let (checked, judges, rooms) = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT (SELECT COUNT(*) FROM tab_team WHERE checked_in = TRUE),
-                (SELECT COUNT(*) FROM tab_checkin WHERE round_number = ?),
-                (SELECT COUNT(*) FROM tab_roomcheckin WHERE round_number = ?)",
-    )
-    .bind(round)
-    .bind(round)
-    .fetch_one(&mut *db)
-    .await?;
+    let prior = round - 1;
+    let (checked, judges, rooms, pending, bye, no_show) =
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM tab_team WHERE checked_in = TRUE),
+                    (SELECT COUNT(*) FROM tab_checkin WHERE round_number = ?),
+                    (SELECT COUNT(*) FROM tab_roomcheckin WHERE round_number = ?),
+                    EXISTS(SELECT 1 FROM tab_round WHERE round_number = ? AND victor = 0),
+                    EXISTS(SELECT 1 FROM tab_round r JOIN tab_bye b ON r.round_number = b.round_number
+                           AND b.bye_team_id IN (r.gov_team_id, r.opp_team_id) WHERE r.round_number = ?),
+                    EXISTS(SELECT 1 FROM tab_round r JOIN tab_noshow n ON r.round_number = n.round_number
+                           AND n.no_show_team_id IN (r.gov_team_id, r.opp_team_id) WHERE r.round_number = ?)",
+        )
+        .bind(round)
+        .bind(round)
+        .bind(prior)
+        .bind(prior)
+        .bind(prior)
+        .fetch_one(db)
+        .await?;
     let minimum = settings.integer("min_byes", 0);
     let bye_count = required_bye_count(checked as usize, minimum).map_err(|_| {
         ChangeError::Conflict(
             "Minimum byes must be between zero and the number of checked-in teams.",
         )
     })?;
-    let prior = round - 1;
-    let (pending, bye, no_show) = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT EXISTS(SELECT 1 FROM tab_round WHERE round_number = ? AND victor = 0),
-                EXISTS(SELECT 1 FROM tab_round r JOIN tab_bye b ON r.round_number = b.round_number
-                       AND b.bye_team_id IN (r.gov_team_id, r.opp_team_id) WHERE r.round_number = ?),
-                EXISTS(SELECT 1 FROM tab_round r JOIN tab_noshow n ON r.round_number = n.round_number
-                       AND n.no_show_team_id IN (r.gov_team_id, r.opp_team_id) WHERE r.round_number = ?)",
-    ).bind(prior).bind(prior).bind(prior).fetch_one(db).await?;
     let previous_error = if pending != 0 {
         Some("Enter the previous round’s results before pairing.")
     } else if bye != 0 {
@@ -329,7 +331,7 @@ async fn checked_in_judges(
 async fn previous_notice(db: &mut MySqlConnection, round: i32) -> Result<String, sqlx::Error> {
     type Row = (i32, String, bool, bool, String, bool, bool);
     for (victor, government, gov_bye, gov_absent, opposition, opp_bye, opp_absent) in sqlx::query_as::<_, Row>(
-        "SELECT r.victor, g.name,
+        "SELECT STRAIGHT_JOIN r.victor, g.name,
             EXISTS(SELECT 1 FROM tab_bye b WHERE b.round_number = r.round_number AND b.bye_team_id = g.id),
             EXISTS(SELECT 1 FROM tab_noshow n WHERE n.round_number = r.round_number AND n.no_show_team_id = g.id),
             o.name,
@@ -482,11 +484,12 @@ async fn apply(
         }
     }
     let before = round_audit::capture(&mut db, round).await?;
-    let source = match trigger {
+    let (source, backup) = match trigger {
         Trigger::Pair | Trigger::RePair => {
             readiness(&mut db, &settings, round).await?.issue()?;
-            app.backups
-                .pre_pairing(round, trigger)
+            let backup = app
+                .backups
+                .pre_pairing(&mut db, round, trigger)
                 .await
                 .map_err(ChangeError::Conflict)?;
             if matches!(trigger, Trigger::RePair) {
@@ -548,25 +551,28 @@ async fn apply(
                 .execute(&mut *db)
                 .await?;
             write_release(&mut db, false).await?;
-            if matches!(trigger, Trigger::Pair) {
+            let source = if matches!(trigger, Trigger::Pair) {
                 "staff pairing"
             } else {
                 "staff re-pairing"
-            }
+            };
+            (source, backup)
         }
         Trigger::Judges => {
             let panels = judge_assignment::plan(&mut db, &settings, round).await?;
-            app.backups
-                .pre_pairing(round, trigger)
+            let backup = app
+                .backups
+                .pre_pairing(&mut db, round, trigger)
                 .await
                 .map_err(ChangeError::Conflict)?;
             judge_assignment::save(&mut db, round, panels).await?;
-            "staff judge assignment"
+            ("staff judge assignment", backup)
         }
         Trigger::Rooms => {
             let assignments = room_assignment::plan(&mut db, &settings, round).await?;
-            app.backups
-                .pre_pairing(round, trigger)
+            let backup = app
+                .backups
+                .pre_pairing(&mut db, round, trigger)
                 .await
                 .map_err(ChangeError::Conflict)?;
             for chunk in assignments.chunks(250) {
@@ -587,12 +593,14 @@ async fn apply(
                 }
                 update.push(")").build().execute(&mut *db).await?;
             }
-            "staff room assignment"
+            ("staff room assignment", backup)
         }
     };
     let after = round_audit::capture(&mut db, round).await?;
     round_audit::record(&mut db, &before, &after, user, source).await?;
+    let published = backup.finish().await.map_err(ChangeError::Conflict)?;
     db.commit().await?;
+    published.keep();
     app.public_cache.evict_inround_pairings();
     Ok(())
 }
@@ -629,31 +637,17 @@ async fn write_release(db: &mut MySqlConnection, released: bool) -> Result<(), s
 }
 
 async fn clear(db: &mut MySqlConnection, round: i32) -> Result<(), sqlx::Error> {
-    for table in [
-        "tab_round_judges",
-        "tab_roundstats",
-        "tab_manualjudgeassignment",
-        "tab_writtenrfdemaillog",
-    ] {
-        let mut query = QueryBuilder::new("DELETE d FROM ");
-        query
-            .push(table)
-            .push(" d JOIN tab_round r ON r.id = d.round_id WHERE r.round_number = ")
-            .push_bind(round)
-            .build()
-            .execute(&mut *db)
-            .await?;
-    }
-    for table in ["tab_bye", "tab_noshow", "tab_round"] {
-        let mut query = QueryBuilder::new("DELETE FROM ");
-        query
-            .push(table)
-            .push(" WHERE round_number = ")
-            .push_bind(round)
-            .build()
-            .execute(&mut *db)
-            .await?;
-    }
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DELETE d FROM tab_round_judges d JOIN tab_round r ON r.id = d.round_id WHERE r.round_number = {round};
+         DELETE d FROM tab_roundstats d JOIN tab_round r ON r.id = d.round_id WHERE r.round_number = {round};
+         DELETE d FROM tab_manualjudgeassignment d JOIN tab_round r ON r.id = d.round_id WHERE r.round_number = {round};
+         DELETE d FROM tab_writtenrfdemaillog d JOIN tab_round r ON r.id = d.round_id WHERE r.round_number = {round};
+         DELETE FROM tab_bye WHERE round_number = {round};
+         DELETE FROM tab_noshow WHERE round_number = {round};
+         DELETE FROM tab_round WHERE round_number = {round};"
+    )))
+    .execute(db)
+    .await?;
     Ok(())
 }
 

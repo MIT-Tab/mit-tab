@@ -188,6 +188,7 @@ async fn reset_tournament(
     }
     app.backups
         .save_named(
+            &mut db,
             "Before New Tournament",
             2,
             &settings.integer("cur_round", 1).to_string(),

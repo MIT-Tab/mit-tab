@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, future::poll_fn};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use mittab_tabulation::{
@@ -7,7 +7,7 @@ use mittab_tabulation::{
     rankings::{Score, Stat},
     rooms::{Room, RoomError, Tag, assign_rooms},
 };
-use sqlx::MySqlConnection;
+use sqlx::{AssertSqlSafe, Either, FromRow, MySqlConnection};
 
 use crate::{
     db::settings::Settings,
@@ -20,14 +20,54 @@ pub async fn plan(
     settings: &Settings,
     round: i32,
 ) -> Result<Vec<(i32, i32)>, ChangeError> {
-    let mut pairings = sqlx::query_as::<_, (i32, i32, i32, i32, i32)>(
-        "SELECT r.id, r.gov_team_id, r.opp_team_id, g.seed, o.seed FROM tab_round r
+    let batch_sql = format!(
+        "SELECT STRAIGHT_JOIN r.id, r.gov_team_id, r.opp_team_id, g.seed, o.seed FROM tab_round r
          JOIN tab_team g ON g.id = r.gov_team_id JOIN tab_team o ON o.id = r.opp_team_id
-         WHERE r.round_number = ? ORDER BY r.id",
-    )
-    .bind(round)
-    .fetch_all(&mut *db)
-    .await?;
+         WHERE r.round_number = {round} ORDER BY r.id;
+         SELECT r.id, CAST(r.rank * 100 AS SIGNED) FROM tab_room r
+         JOIN tab_roomcheckin c ON c.room_id = r.id WHERE c.round_number = {round} ORDER BY r.id;
+         SELECT t.room_id, t.roomtag_id FROM tab_room_tags t JOIN tab_roomcheckin c ON c.room_id = t.room_id
+         WHERE c.round_number = {round};
+         SELECT r.id, t.id, CAST(t.priority * 100 AS SIGNED) FROM tab_round r
+         JOIN tab_team_required_room_tags x ON x.team_id IN (r.gov_team_id, r.opp_team_id)
+         JOIN tab_roomtag t ON t.id = x.roomtag_id WHERE r.round_number = {round}
+         UNION
+         SELECT r.id, t.id, CAST(t.priority * 100 AS SIGNED) FROM tab_round r
+         JOIN tab_round_judges j ON j.round_id = r.id
+         JOIN tab_judge_required_room_tags x ON x.judge_id = j.judge_id
+         JOIN tab_roomtag t ON t.id = x.roomtag_id WHERE r.round_number = {round};"
+    );
+
+    let mut pairings: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
+    let mut rooms: Vec<(i32, i32)> = Vec::new();
+    let mut tags_by_room: HashMap<i32, Vec<i64>> = HashMap::new();
+    let mut required_by_pairing: HashMap<i32, Vec<Tag>> = HashMap::new();
+    {
+        let mut stream = sqlx::raw_sql(AssertSqlSafe(batch_sql)).fetch_many(&mut *db);
+        let mut set = 0usize;
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let Either::Right(row) = item? else {
+                set += 1;
+                continue;
+            };
+            match set {
+                0 => pairings.push(FromRow::from_row(&row)?),
+                1 => rooms.push(FromRow::from_row(&row)?),
+                2 => {
+                    let (room, tag): (i32, i32) = FromRow::from_row(&row)?;
+                    tags_by_room.entry(room).or_default().push(i64::from(tag));
+                }
+                3 => {
+                    let (pairing, tag, priority): (i32, i32, i32) = FromRow::from_row(&row)?;
+                    required_by_pairing.entry(pairing).or_default().push(Tag {
+                        id: i64::from(tag),
+                        priority_hundredths: priority,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
     if pairings.is_empty() {
         return Err(ChangeError::Conflict(
             "There are no debates to assign rooms to.",
@@ -66,41 +106,6 @@ pub async fn plan(
         });
     }
 
-    let rooms = sqlx::query_as::<_, (i32, i32)>(
-        "SELECT r.id, CAST(r.rank * 100 AS SIGNED) FROM tab_room r
-         JOIN tab_roomcheckin c ON c.room_id = r.id WHERE c.round_number = ? ORDER BY r.id",
-    )
-    .bind(round)
-    .fetch_all(&mut *db)
-    .await?;
-    let mut tags_by_room: HashMap<i32, Vec<i64>> = HashMap::new();
-    for (room, tag) in sqlx::query_as::<_, (i32, i32)>(
-        "SELECT t.room_id, t.roomtag_id FROM tab_room_tags t JOIN tab_roomcheckin c ON c.room_id = t.room_id
-         WHERE c.round_number = ?",
-    ).bind(round).fetch_all(&mut *db).await? {
-        tags_by_room.entry(room).or_default().push(i64::from(tag));
-    }
-    let mut required_by_pairing: HashMap<i32, Vec<Tag>> = HashMap::new();
-    for (pairing, tag, priority) in sqlx::query_as::<_, (i32, i32, i32)>(
-        "SELECT r.id, t.id, CAST(t.priority * 100 AS SIGNED) FROM tab_round r
-         JOIN tab_team_required_room_tags x ON x.team_id IN (r.gov_team_id, r.opp_team_id)
-         JOIN tab_roomtag t ON t.id = x.roomtag_id WHERE r.round_number = ?
-         UNION
-         SELECT r.id, t.id, CAST(t.priority * 100 AS SIGNED) FROM tab_round r
-         JOIN tab_round_judges j ON j.round_id = r.id
-         JOIN tab_judge_required_room_tags x ON x.judge_id = j.judge_id
-         JOIN tab_roomtag t ON t.id = x.roomtag_id WHERE r.round_number = ?",
-    )
-    .bind(round)
-    .bind(round)
-    .fetch_all(db)
-    .await?
-    {
-        required_by_pairing.entry(pairing).or_default().push(Tag {
-            id: i64::from(tag),
-            priority_hundredths: priority,
-        });
-    }
     let pairings_clone = pairings.clone();
     let rooms_clone = rooms.clone();
     let assignments = run_tabulation_cpu(move || {

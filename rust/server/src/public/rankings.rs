@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, future::poll_fn};
 
 use axum::{
     Extension, Form,
@@ -13,7 +13,7 @@ use mittab_tabulation::{
     rankings::{Score, Stat},
 };
 use serde::Serialize;
-use sqlx::MySqlConnection;
+use sqlx::{Either, FromRow, MySqlConnection};
 
 use crate::{
     App,
@@ -265,60 +265,137 @@ pub fn policy(settings: &Settings) -> ScoringPolicy {
     }
 }
 
-pub(crate) fn django_hundredths(value: f64) -> String {
-    let digits = value.abs().to_string();
+pub(crate) fn write_django_hundredths(out: &mut String, value: f64) {
+    use std::fmt::Write as _;
+    let abs = value.abs();
+    if abs.is_finite() && abs < 1e15 {
+        // Fast path for normal tournament scores (0..10000): exact scaled integer
+        // rounding matches Decimal.quantize(0.01, ROUND_HALF_UP) without float->string allocs.
+        let scaled = abs * 100.0;
+        let truncated = scaled.floor();
+        let frac = scaled - truncated;
+        // Only fall back near the exact half-way boundary where IEEE-754 binary
+        // representation might differ from decimal string representation.
+        if (frac - 0.5).abs() > 1e-7 {
+            let total_cents = if frac >= 0.5 {
+                truncated as u64 + 1
+            } else {
+                truncated as u64
+            };
+            let whole = total_cents / 100;
+            let cents = total_cents % 100;
+            if value < 0.0 && total_cents != 0 {
+                out.push('-');
+            }
+            let _ = write!(out, "{whole}.{cents:02}");
+            return;
+        }
+    }
+    let digits = abs.to_string();
     let (whole, fraction) = digits.split_once('.').unwrap_or((&digits, ""));
     let Ok(mut whole) = whole.parse::<u64>() else {
-        return format!("{value:.2}");
+        let _ = write!(out, "{value:.2}");
+        return;
     };
     let mut fraction = fraction.bytes().map(|digit| u64::from(digit - b'0'));
     let mut cents = fraction.next().unwrap_or(0) * 10 + fraction.next().unwrap_or(0);
     cents += u64::from(fraction.next().is_some_and(|digit| digit >= 5));
     whole += cents / 100;
     cents %= 100;
-    let sign = if value < 0.0 && (whole != 0 || cents != 0) {
-        "-"
-    } else {
-        ""
-    };
-    format!("{sign}{whole}.{cents:02}")
+    if value < 0.0 && (whole != 0 || cents != 0) {
+        out.push('-');
+    }
+    let _ = write!(out, "{whole}.{cents:02}");
+}
+
+pub(crate) fn django_hundredths(value: f64) -> String {
+    let mut out = String::with_capacity(12);
+    write_django_hundredths(&mut out, value);
+    out
 }
 
 pub async fn teams(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
     public_cache::render(&app, actor, Page::TeamRankings, async |db| {
-        let display = configured(db, 0).await?;
-        let config = &display[0];
-        if !config.visible {
+        const PRELUDE_SQL: &str = "
+            SELECT slug, is_enabled, include_speaks, include_ranks, max_visible, round_number
+                FROM tab_publicdisplaysetting WHERE display_type IN ('ranking','ballot');
+            SELECT `key`, value, value_string FROM tab_tabsettings
+                WHERE `key` IN (
+                    'cur_round','lenient_late','debaters_public',
+                    'theme_color','pairing_released','judges_public','teams_public',
+                    'motions_enabled','var_teams_visible','nov_teams_visible',
+                    'publish_tab_cards_with_first_outround'
+                ) ORDER BY id;
+            SELECT EXISTS(SELECT 1 FROM tab_round),
+              COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 0), -1),
+              COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 1), -1),
+              EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug = 'team' AND display_type = 'ranking' AND is_enabled = TRUE),
+              EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug IN ('varsity','novice') AND display_type = 'ranking' AND is_enabled = TRUE),
+              EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE display_type = 'ballot' AND is_enabled = TRUE);
+            SELECT t.id, t.name, d.name FROM tab_team t
+              LEFT JOIN tab_team_debaters m ON m.team_id = t.id
+              LEFT JOIN tab_debater d ON d.id = m.debater_id
+              WHERE t.ranking_public = TRUE ORDER BY d.name, d.id;
+        ";
+        let mut display_rows: HashMap<String, (bool, bool, bool, u32, Option<u32>)> =
+            HashMap::new();
+        let mut setting_rows = Vec::with_capacity(12);
+        let mut shell_flags: Option<legacy_html::ShellFlags> = None;
+        let mut raw_metadata: Vec<(i32, String, Option<String>)> = Vec::with_capacity(400);
+        {
+            let mut stream = sqlx::raw_sql(PRELUDE_SQL).fetch_many(&mut *db);
+            let mut set = 0usize;
+            while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let Either::Right(row) = item? else {
+                    set += 1;
+                    continue;
+                };
+                match set {
+                    0 => {
+                        let (slug, public, speaks, ranks, maximum, round): (
+                            String,
+                            bool,
+                            bool,
+                            bool,
+                            u32,
+                            Option<u32>,
+                        ) = FromRow::from_row(&row)?;
+                        display_rows.insert(slug, (public, speaks, ranks, maximum, round));
+                    }
+                    1 => setting_rows.push(FromRow::from_row(&row)?),
+                    2 => shell_flags = Some(FromRow::from_row(&row)?),
+                    3 => raw_metadata.push(FromRow::from_row(&row)?),
+                    _ => {}
+                }
+            }
+        }
+        let (visible, speaks, _ranks, maximum, round) = display_rows
+            .get("team")
+            .copied()
+            .unwrap_or((false, false, false, 1000, None));
+        if !visible {
             return Ok(access::found(PUBLIC_ERROR));
         }
-        let settings =
-            Settings::load(db, &["cur_round", "lenient_late", "debaters_public"]).await?;
-        let tournament = TournamentData::load(db).await?;
-        let mut metadata: HashMap<_, (String, Vec<String>)> = HashMap::new();
-        for (id, team, debater) in sqlx::query_as::<_, (i32, String, Option<String>)>(
-            "SELECT t.id, t.name, d.name FROM tab_team t
-             LEFT JOIN tab_team_debaters m ON m.team_id = t.id AND ?
-             LEFT JOIN tab_debater d ON d.id = m.debater_id
-             WHERE t.ranking_public = TRUE ORDER BY d.name, d.id",
-        )
-        .bind(settings.flag("debaters_public", true))
-        .fetch_all(&mut *db)
-        .await?
-        {
+        let settings = Settings::from_rows(setting_rows);
+        let shell_flags = shell_flags.unwrap_or((false, -1, -1, false, false, false));
+        let debaters_public = settings.flag("debaters_public", true);
+        let mut metadata: HashMap<_, (String, Vec<String>)> = HashMap::with_capacity(200);
+        for (id, team, debater) in raw_metadata {
             let (_, debaters) = metadata
                 .entry(i64::from(id))
                 .or_insert_with(|| (team, Vec::new()));
-            if let Some(debater) = debater {
+            if debaters_public && let Some(debater) = debater {
                 debaters.push(debater);
             }
         }
+        let tournament = TournamentData::load(db).await?;
 
         let standings = tournament
             .scores(
                 policy(&settings),
                 RoundFilter {
                     exclude: None,
-                    through: Some(i32::try_from(config.round.unwrap_or(0)).unwrap_or(i32::MAX)),
+                    through: Some(i32::try_from(round.unwrap_or(0)).unwrap_or(i32::MAX)),
                 },
             )
             .map_err(|message| sqlx::Error::Protocol(message.into()))?;
@@ -334,16 +411,12 @@ pub async fn teams(State(app): State<App>, Extension(actor): Extension<Actor>) -
                     },
                     debaters: debaters.join(", "),
                     wins: standing.score.get(Stat::Wins) as i32,
-                    speaks: config
-                        .speaks
-                        .then(|| django_hundredths(standing.score.get(Stat::Speaks))),
-                    ranks: config
-                        .speaks
-                        .then(|| django_hundredths(standing.score.get(Stat::Ranks))),
+                    speaks: speaks.then(|| django_hundredths(standing.score.get(Stat::Speaks))),
+                    ranks: speaks.then(|| django_hundredths(standing.score.get(Stat::Ranks))),
                 })
             })
             .collect();
-        if config.speaks {
+        if speaks {
             for (index, row) in rows.iter_mut().enumerate() {
                 row.place = index + 1;
             }
@@ -358,15 +431,22 @@ pub async fn teams(State(app): State<App>, Extension(actor): Extension<Actor>) -
                 place += bracket.len();
             }
         }
-        rows.truncate(config.maximum as usize);
-        let shell = legacy_html::shell(db, actor, "/public/team-rankings/").await?;
+        rows.truncate(maximum as usize);
+        let shell = legacy_html::shell_from_parts(
+            db,
+            actor,
+            "/public/team-rankings/",
+            &settings,
+            shell_flags,
+        )
+        .await?;
         Ok(legacy_html::render(
             "public/public_team_results.html",
             shell,
             context! {
                 title => "Team Rankings",
                 public_team_rows => rows,
-                show_scores => config.speaks,
+                show_scores => speaks,
             },
             StatusCode::OK,
         ))
@@ -405,23 +485,90 @@ fn speaker_columns(score: Score, adjusted: bool) -> Vec<SpeakerColumn> {
 
 pub async fn speaker_page(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
     public_cache::render(&app, actor, Page::SpeakerRankings, async |db| {
-        let display = configured(db, 0).await?;
-        if !display[1..].iter().any(|config| config.visible) {
+        const PRELUDE_SQL: &str = "
+            SELECT slug, is_enabled, include_speaks, include_ranks, max_visible, round_number
+                FROM tab_publicdisplaysetting WHERE display_type IN ('ranking','ballot');
+            SELECT `key`, value, value_string FROM tab_tabsettings
+                WHERE `key` IN (
+                    'cur_round','tot_rounds','lenient_late','var_teams_visible','nov_teams_visible',
+                    'speaker_rankings_use_single_adjusted',
+                    'theme_color','pairing_released','judges_public','teams_public',
+                    'motions_enabled','publish_tab_cards_with_first_outround'
+                ) ORDER BY id;
+            SELECT EXISTS(SELECT 1 FROM tab_round),
+              COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 0), -1),
+              COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 1), -1),
+              EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug = 'team' AND display_type = 'ranking' AND is_enabled = TRUE),
+              EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug IN ('varsity','novice') AND display_type = 'ranking' AND is_enabled = TRUE),
+              EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE display_type = 'ballot' AND is_enabled = TRUE);
+            SELECT d.id, d.name, t.name FROM tab_debater d
+             LEFT JOIN (SELECT debater_id, MIN(team_id) AS team_id FROM tab_team_debaters GROUP BY debater_id) m
+               ON m.debater_id = d.id
+             LEFT JOIN tab_team t ON t.id = m.team_id;
+        ";
+        let mut display_rows: HashMap<String, (bool, bool, bool, u32, Option<u32>)> =
+            HashMap::new();
+        let mut setting_rows = Vec::with_capacity(14);
+        let mut shell_flags: Option<legacy_html::ShellFlags> = None;
+        let mut names: HashMap<i32, (String, Option<String>)> = HashMap::with_capacity(400);
+        {
+            let mut stream = sqlx::raw_sql(PRELUDE_SQL).fetch_many(&mut *db);
+            let mut set = 0usize;
+            while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let Either::Right(row) = item? else {
+                    set += 1;
+                    continue;
+                };
+                match set {
+                    0 => {
+                        let (slug, public, speaks, ranks, maximum, round): (
+                            String,
+                            bool,
+                            bool,
+                            bool,
+                            u32,
+                            Option<u32>,
+                        ) = FromRow::from_row(&row)?;
+                        display_rows.insert(slug, (public, speaks, ranks, maximum, round));
+                    }
+                    1 => setting_rows.push(FromRow::from_row(&row)?),
+                    2 => shell_flags = Some(FromRow::from_row(&row)?),
+                    3 => {
+                        let (id, name, team): (i32, String, Option<String>) =
+                            FromRow::from_row(&row)?;
+                        names.insert(id, (name, team));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let display: Vec<Display> = RANKINGS[1..]
+            .iter()
+            .map(|&(slug, label, limit)| {
+                let (visible, speaks, ranks, maximum, round) = display_rows
+                    .get(slug)
+                    .copied()
+                    .unwrap_or((false, false, false, limit, None));
+                Display {
+                    slug: slug.into(),
+                    label: label.into(),
+                    kind: "ranking",
+                    visible,
+                    speaks,
+                    ranks,
+                    maximum,
+                    round,
+                }
+            })
+            .collect();
+        if !display.iter().any(|config| config.visible) {
             return Ok(access::found(PUBLIC_ERROR));
         }
-        let settings = Settings::load(db, speakers::SETTINGS).await?;
+        let settings = Settings::from_rows(setting_rows);
+        let shell_flags = shell_flags.unwrap_or((false, -1, -1, false, false, false));
         let ordered = speakers::ordered_speaker_rows(db, &settings).await?;
-        let names: HashMap<_, _> = sqlx::query_as::<_, (i32, String, Option<String>)>(
-            "SELECT d.id, d.name, t.name FROM tab_debater d LEFT JOIN tab_team t
-             ON t.id = (SELECT MIN(m.team_id) FROM tab_team_debaters m WHERE m.debater_id = d.id)",
-        )
-        .fetch_all(&mut *db)
-        .await?
-        .into_iter()
-        .map(|(id, name, team)| (id, (name, team)))
-        .collect();
         let adjusted = settings.flag("speaker_rankings_use_single_adjusted", false);
-        let sections: Vec<_> = display[1..]
+        let sections: Vec<_> = display
             .iter()
             .enumerate()
             .map(|(division, config)| {
@@ -458,7 +605,14 @@ pub async fn speaker_page(State(app): State<App>, Extension(actor): Extension<Ac
                 }
             })
             .collect();
-        let shell = legacy_html::shell(db, actor, "/public/speaker-rankings/").await?;
+        let shell = legacy_html::shell_from_parts(
+            db,
+            actor,
+            "/public/speaker-rankings/",
+            &settings,
+            shell_flags,
+        )
+        .await?;
         Ok(legacy_html::render(
             "public/public_speaker_rankings.html",
             shell,
@@ -506,7 +660,7 @@ async fn ballots_for(
 ) -> Result<RoundBallots, sqlx::Error> {
     let number = config.round.unwrap_or(0);
     let rows = sqlx::query_as::<_, (i32, i32, String, i32, String, i32)>(
-        "SELECT r.id, g.id, g.name, o.id, o.name, r.victor FROM tab_round r
+        "SELECT STRAIGHT_JOIN r.id, g.id, g.name, o.id, o.name, r.victor FROM tab_round r
          JOIN tab_team g ON g.id = r.gov_team_id JOIN tab_team o ON o.id = r.opp_team_id
          WHERE r.round_number = ? AND r.victor IN (1,2,3,4) AND g.ranking_public AND o.ranking_public
          ORDER BY g.name, o.name, r.id",
@@ -514,7 +668,7 @@ async fn ballots_for(
     let mut scores: HashMap<(i32, bool), Vec<BallotSpeaker>> = HashMap::new();
     type Row = (i32, bool, String, Option<String>, Option<String>);
     for (id, govt, name, speaks, ranks) in sqlx::query_as::<_, Row>(
-        "SELECT r.id, m.team_id = r.gov_team_id, d.name,
+        "SELECT STRAIGHT_JOIN r.id, m.team_id = r.gov_team_id, d.name,
                 IF(?, CAST(s.speaks AS CHAR), NULL), IF(?, CAST(s.ranks AS CHAR), NULL)
          FROM tab_round r JOIN tab_team g ON g.id = r.gov_team_id JOIN tab_team o ON o.id = r.opp_team_id
          JOIN tab_team_debaters m ON m.team_id IN (g.id, o.id) JOIN tab_debater d ON d.id = m.debater_id
@@ -589,4 +743,28 @@ pub async fn ballots(State(app): State<App>, Extension(actor): Extension<Actor>)
         ))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn django_hundredths_rounds_half_up_and_handles_edges() {
+        let cases = [
+            (0.0, "0.00"),
+            (-0.0, "0.00"),
+            (-0.004, "0.00"),
+            (27.5, "27.50"),
+            (27.255, "27.26"),
+            (27.245, "27.25"),
+            (132.995, "133.00"),
+            (-2.345, "-2.35"),
+            (100.0 / 3.0, "33.33"),
+            (200.0 / 3.0, "66.67"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(django_hundredths(value), expected, "value={value}");
+        }
+    }
 }

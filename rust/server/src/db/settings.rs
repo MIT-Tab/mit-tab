@@ -42,6 +42,12 @@ impl Settings {
             .build_query_as::<(String, Option<i32>, Option<String>)>()
             .fetch_all(db)
             .await?;
+        Ok(Self::from_rows(rows))
+    }
+
+    pub fn from_rows(
+        rows: impl IntoIterator<Item = (String, Option<i32>, Option<String>)>,
+    ) -> Self {
         let mut values = HashMap::new();
         for (key, integer, text) in rows {
             match text
@@ -57,7 +63,7 @@ impl Settings {
                 }
             }
         }
-        Ok(Self(values))
+        Self(values)
     }
 
     pub fn integer(&self, name: &str, default: i32) -> i32 {

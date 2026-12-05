@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, future::poll_fn};
 
 use axum::{Json, extract::State, http::StatusCode, response::Response};
 use chrono::Utc;
@@ -8,7 +8,7 @@ use mittab_tabulation::{
     standings::{Speaker, speaker_standings},
 };
 use serde::Serialize;
-use sqlx::MySqlConnection;
+use sqlx::{Either, FromRow, MySqlConnection, Row};
 
 use crate::{App, db::settings::Settings, private, public::publication, unavailable};
 
@@ -104,36 +104,85 @@ pub async fn ordered_speaker_rows(
     db: &mut MySqlConnection,
     settings: &Settings,
 ) -> Result<Vec<RankedSpeaker>, sqlx::Error> {
-    let rows: Vec<_> = sqlx::query_as::<_, (i32, Option<i32>, i32, Option<i32>)>(
-        "SELECT id, apda_id, novice_status, tiebreaker FROM tab_debater ORDER BY name",
-    )
-    .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .map(|(id, apda_id, novice_status, coin_flip)| SpeakerRow {
-        id,
-        apda_id,
-        novice_status,
-        coin_flip,
-    })
-    .collect();
-    let teams: HashMap<i32, i32> = sqlx::query_as::<_, (i32, i32)>(
-        "SELECT debater_id, MIN(team_id) FROM tab_team_debaters GROUP BY debater_id",
-    )
-    .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .collect();
-    let byes = attendance_rows(
-        db,
-        "SELECT bye_team_id, round_number FROM tab_bye ORDER BY id",
-    )
-    .await?;
-    let no_shows = attendance_rows(
-        db,
-        "SELECT no_show_team_id, round_number FROM tab_noshow ORDER BY id",
-    )
-    .await?;
+    const SPEAKERS_BATCH: &str = "
+        SELECT id, apda_id, novice_status, tiebreaker FROM tab_debater ORDER BY name;
+        SELECT debater_id, MIN(team_id) FROM tab_team_debaters GROUP BY debater_id;
+        SELECT bye_team_id, round_number FROM tab_bye ORDER BY id;
+        SELECT no_show_team_id, round_number FROM tab_noshow ORDER BY id;
+        SELECT id, round_number, gov_team_id, opp_team_id, victor FROM tab_round;
+        SELECT debater_id, round_id, CAST(speaks AS CHAR), CAST(ranks AS CHAR)
+            FROM tab_roundstats ORDER BY id;
+    ";
+    let mut rows: Vec<SpeakerRow> = Vec::with_capacity(400);
+    let mut teams: HashMap<i32, i32> = HashMap::with_capacity(400);
+    let mut byes: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut no_shows: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut rounds: HashMap<i32, Round> = HashMap::with_capacity(400);
+    let mut ballot_rows: Vec<(i32, i32, f64, f64)> = Vec::with_capacity(1600);
+
+    {
+        let mut stream = sqlx::raw_sql(SPEAKERS_BATCH).fetch_many(&mut *db);
+        let mut set = 0usize;
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let Either::Right(row) = item? else {
+                set += 1;
+                continue;
+            };
+            match set {
+                0 => {
+                    let (id, apda_id, novice_status, coin_flip) = FromRow::from_row(&row)?;
+                    rows.push(SpeakerRow {
+                        id,
+                        apda_id,
+                        novice_status,
+                        coin_flip,
+                    });
+                }
+                1 => {
+                    let (debater_id, team_id): (i32, i32) = FromRow::from_row(&row)?;
+                    teams.insert(debater_id, team_id);
+                }
+                2 => {
+                    let (team_id, number): (i32, i32) = FromRow::from_row(&row)?;
+                    byes.entry(team_id).or_default().push(number);
+                }
+                3 => {
+                    let (team_id, number): (i32, i32) = FromRow::from_row(&row)?;
+                    no_shows.entry(team_id).or_default().push(number);
+                }
+                4 => {
+                    let (id, number, gov, opp, victor): (i32, i32, i32, i32, i32) =
+                        FromRow::from_row(&row)?;
+                    let outcome = crate::domain::Victor::from_db(victor).to_outcome();
+                    rounds.insert(
+                        id,
+                        Round {
+                            id: i64::from(id),
+                            number,
+                            government: i64::from(gov),
+                            opposition: i64::from(opp),
+                            outcome,
+                        },
+                    );
+                }
+                5 => {
+                    let debater: i32 = row.try_get(0)?;
+                    let round: i32 = row.try_get(1)?;
+                    let speaks = row
+                        .try_get::<&str, _>(2)?
+                        .parse::<f64>()
+                        .map_err(|_| sqlx::Error::Protocol("Invalid speaks".into()))?;
+                    let ranks = row
+                        .try_get::<&str, _>(3)?
+                        .parse::<f64>()
+                        .map_err(|_| sqlx::Error::Protocol("Invalid ranks".into()))?;
+                    ballot_rows.push((debater, round, speaks, ranks));
+                }
+                _ => {}
+            }
+        }
+    }
+
     let attendance: HashMap<_, _> = teams
         .values()
         .copied()
@@ -149,43 +198,11 @@ pub async fn ordered_speaker_rows(
         })
         .collect();
 
-    let rounds: HashMap<_, _> = sqlx::query_as::<_, (i32, i32, i32, i32, i32)>(
-        "SELECT id, round_number, gov_team_id, opp_team_id, victor FROM tab_round",
-    )
-    .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .map(|(id, number, gov, opp, victor)| {
-        let outcome = crate::domain::Victor::from_db(victor).to_outcome();
-        (
-            id,
-            Round {
-                id: i64::from(id),
-                number,
-                government: i64::from(gov),
-                opposition: i64::from(opp),
-                outcome,
-            },
-        )
-    })
-    .collect();
-    let ballot_rows = sqlx::query_as::<_, (i32, i32, String, String)>(
-        "SELECT debater_id, round_id, CAST(speaks AS CHAR), CAST(ranks AS CHAR)
-         FROM tab_roundstats ORDER BY id",
-    )
-    .fetch_all(db)
-    .await?;
-    let mut ballots: HashMap<_, Vec<_>> = HashMap::new();
+    let mut ballots: HashMap<i32, Vec<Ballot<'_>>> = HashMap::with_capacity(rows.len());
     for (debater, round, speaks, ranks) in ballot_rows {
         let round = rounds
             .get(&round)
             .ok_or_else(|| sqlx::Error::Protocol("Ballot round is missing".into()))?;
-        let speaks = speaks
-            .parse::<f64>()
-            .map_err(|_| sqlx::Error::Protocol("Invalid speaks".into()))?;
-        let ranks = ranks
-            .parse::<f64>()
-            .map_err(|_| sqlx::Error::Protocol("Invalid ranks".into()))?;
         ballots.entry(debater).or_default().push(Ballot {
             round,
             speaks,
@@ -227,15 +244,4 @@ pub async fn ordered_speaker_rows(
             tied_forward: index + 1 < count && standing.tiebreaker_with_next.is_none(),
         })
         .collect())
-}
-
-async fn attendance_rows(
-    db: &mut MySqlConnection,
-    query: &'static str,
-) -> Result<HashMap<i32, Vec<i32>>, sqlx::Error> {
-    let mut by_team: HashMap<_, Vec<_>> = HashMap::new();
-    for (team_id, number) in sqlx::query_as::<_, (i32, i32)>(query).fetch_all(db).await? {
-        by_team.entry(team_id).or_default().push(number);
-    }
-    Ok(by_team)
 }

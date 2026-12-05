@@ -1,7 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::poll_fn,
+};
 
 use axum::http::HeaderMap;
-use sqlx::{Acquire, MySqlConnection};
+use sqlx::{Acquire, Either, FromRow, MySqlConnection};
 
 use crate::{
     App,
@@ -40,28 +43,47 @@ pub async fn export(db: &mut MySqlConnection, roster: Roster) -> Result<Sheet, s
 }
 
 async fn teams(db: &mut MySqlConnection) -> Result<Vec<Vec<String>>, sqlx::Error> {
+    const TEAMS_EXPORT_SQL: &str = "
+        SELECT m.team_id, d.name, d.novice_status, d.email, d.apda_id
+            FROM tab_team_debaters m JOIN tab_debater d ON d.id = m.debater_id
+            ORDER BY m.team_id, d.name, d.id;
+        SELECT t.id, t.name, s.name, h.name, t.seed FROM tab_team t
+            JOIN tab_school s ON s.id = t.school_id LEFT JOIN tab_school h ON h.id = t.hybrid_school_id
+            ORDER BY t.name, t.id;
+    ";
     let mut debaters: BTreeMap<i32, Vec<[String; 4]>> = BTreeMap::new();
-    let rows = sqlx::query_as::<_, (i32, String, i32, Option<String>, Option<i32>)>(
-        "SELECT m.team_id, d.name, d.novice_status, d.email, d.apda_id
-         FROM tab_team_debaters m JOIN tab_debater d ON d.id = m.debater_id ORDER BY m.team_id, d.name, d.id",
-    ).fetch_all(&mut *db).await?;
-    for (team, name, status, email, apda_id) in rows {
-        let status = if status == 1 { "Novice" } else { "Varsity" };
-        debaters.entry(team).or_default().push([
-            name,
-            status.into(),
-            email.unwrap_or_default(),
-            apda_id.map(|id| id.to_string()).unwrap_or_default(),
-        ]);
+    let mut team_rows: Vec<(i32, String, String, Option<String>, i32)> = Vec::with_capacity(200);
+    {
+        let mut stream = sqlx::raw_sql(TEAMS_EXPORT_SQL).fetch_many(db);
+        let mut set = 0usize;
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let Either::Right(row) = item? else {
+                set += 1;
+                continue;
+            };
+            match set {
+                0 => {
+                    let (team, name, status, email, apda_id): (
+                        i32,
+                        String,
+                        i32,
+                        Option<String>,
+                        Option<i32>,
+                    ) = FromRow::from_row(&row)?;
+                    let status = if status == 1 { "Novice" } else { "Varsity" };
+                    debaters.entry(team).or_default().push([
+                        name,
+                        status.into(),
+                        email.unwrap_or_default(),
+                        apda_id.map(|id| id.to_string()).unwrap_or_default(),
+                    ]);
+                }
+                1 => team_rows.push(FromRow::from_row(&row)?),
+                _ => {}
+            }
+        }
     }
-    Ok(
-        sqlx::query_as::<_, (i32, String, String, Option<String>, i32)>(
-            "SELECT t.id, t.name, s.name, h.name, t.seed FROM tab_team t
-         JOIN tab_school s ON s.id = t.school_id LEFT JOIN tab_school h ON h.id = t.hybrid_school_id
-         ORDER BY t.name, t.id",
-        )
-        .fetch_all(db)
-        .await?
+    Ok(team_rows
         .into_iter()
         .map(|(id, name, school, hybrid, seed)| {
             let seed = match seed {
@@ -77,8 +99,7 @@ async fn teams(db: &mut MySqlConnection) -> Result<Vec<Vec<String>>, sqlx::Error
             row.resize(12, String::new());
             row
         })
-        .collect(),
-    )
+        .collect())
 }
 
 async fn judges(

@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    future::poll_fn,
+};
 
 use axum::{
     Extension,
@@ -8,7 +11,7 @@ use axum::{
 };
 use minijinja::context;
 use serde::Serialize;
-use sqlx::MySqlConnection;
+use sqlx::{AssertSqlSafe, Either, FromRow, MySqlConnection, Row};
 
 use crate::{
     App,
@@ -94,39 +97,152 @@ async fn pairings(
     actor: Actor,
     selected: Option<i32>,
 ) -> Result<Response, sqlx::Error> {
-    let settings = Settings::load(db, DISPLAY_SETTINGS).await?;
+    // Load display settings + shell settings + shell flags (including has_inrounds) in 1 round-trip.
+    const PRELUDE_SQL: &str = "
+        SELECT `key`, value, value_string FROM tab_tabsettings
+        WHERE `key` IN (
+            'cur_round','pairing_released','debaters_public','var_teams_visible','nov_teams_visible',
+            'theme_color','judges_public','teams_public','motions_enabled',
+            'publish_tab_cards_with_first_outround'
+        ) ORDER BY id;
+        SELECT EXISTS(SELECT 1 FROM tab_round),
+          COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 0), -1),
+          COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 1), -1),
+          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug = 'team' AND display_type = 'ranking' AND is_enabled = TRUE),
+          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug IN ('varsity','novice') AND display_type = 'ranking' AND is_enabled = TRUE),
+          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE display_type = 'ballot' AND is_enabled = TRUE);
+    ";
+    let mut setting_rows = Vec::with_capacity(12);
+    let mut shell_flags: Option<legacy_html::ShellFlags> = None;
+    {
+        let mut stream = sqlx::raw_sql(PRELUDE_SQL).fetch_many(&mut *db);
+        let mut set = 0usize;
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let Either::Right(row) = item? else {
+                set += 1;
+                continue;
+            };
+            match set {
+                0 => setting_rows.push(FromRow::from_row(&row)?),
+                1 => shell_flags = Some(FromRow::from_row(&row)?),
+                _ => {}
+            }
+        }
+    }
+    let settings = Settings::from_rows(setting_rows);
+    let shell_flags = shell_flags.unwrap_or((false, -1, -1, false, false, false));
     let current = settings.integer("cur_round", 1).saturating_sub(1);
     let round = selected.unwrap_or(current);
     let path = selected.map_or("/public/pairings/".into(), |round| {
         format!("/public/pairings/{round}/")
     });
     if selected.is_some() && (round < 1 || round >= current) {
-        return pairing_not_found(db, actor, &path).await;
+        let shell = legacy_html::shell_from_parts(db, actor, &path, &settings, shell_flags).await?;
+        return Ok(legacy_html::render(
+            "common/404.html",
+            shell,
+            context! {},
+            StatusCode::NOT_FOUND,
+        ));
     }
-    if selected.is_none() && !has_inrounds(db).await? {
+    if selected.is_none() && !shell_flags.0 {
         return Ok(access::found("/public/access-error/"));
     }
     let published = selected.is_some() || settings.integer("pairing_released", 0) == 1;
     let members_public = settings.flag("debaters_public", true);
-    let (team_count, byes, unpaired, rows, teams) = if published {
-        let teams = paired_teams(db, members_public).await?;
-        let rows = assigned_pairs(db, round).await?;
-        let mut paired: HashSet<_> = rows
-            .iter()
-            .flat_map(|row| [row.government, row.opposition])
+    let var_vis = settings.integer("var_teams_visible", 256);
+    let nov_vis = settings.integer("nov_teams_visible", 256);
+    let nav_var = shell_flags.1 >= 0 && shell_flags.1 >= var_vis;
+    let nav_nov = shell_flags.2 >= 0 && shell_flags.2 >= nov_vis;
+    let (team_count, byes, unpaired, rows, teams, nav_numbers) = if published {
+        let debater_query = if members_public {
+            "SELECT m.team_id, d.name FROM tab_team_debaters m \
+             JOIN tab_debater d ON d.id = m.debater_id ORDER BY m.team_id, d.name;"
+        } else {
+            "SELECT 0, '' WHERE 0;"
+        };
+        let batch_sql = format!(
+            "SELECT id, name FROM tab_team;
+             {debater_query}
+             SELECT r.id, j.name, COALESCE(j.id = r.chair_id, 0)
+                 FROM tab_round r JOIN tab_round_judges m ON m.round_id = r.id
+                 JOIN tab_judge j ON j.id = m.judge_id
+                 WHERE r.round_number = {round} ORDER BY r.id, j.name;
+             SELECT STRAIGHT_JOIN r.id, r.gov_team_id, r.opp_team_id, government.name, room.name
+                 FROM tab_round r JOIN tab_team government ON government.id = r.gov_team_id
+                 LEFT JOIN tab_room room ON room.id = r.room_id
+                 WHERE r.round_number = {round} ORDER BY r.id;
+             SELECT bye_team_id FROM tab_bye WHERE round_number = {round} ORDER BY id;
+             SELECT id FROM tab_team WHERE checked_in = TRUE ORDER BY id;
+             SELECT DISTINCT round_number FROM tab_round WHERE round_number <= {current} ORDER BY round_number;"
+        );
+        let mut teams: HashMap<i32, Team> = HashMap::with_capacity(200);
+        let mut judges_by_round: HashMap<i32, Vec<Judge>> = HashMap::with_capacity(100);
+        let mut pair_rows: Vec<(i32, i32, i32, String, Option<String>)> = Vec::with_capacity(100);
+        let mut byes: Vec<i32> = Vec::new();
+        let mut checked: Vec<i32> = Vec::with_capacity(200);
+        let mut nav_numbers: Vec<i32> = Vec::with_capacity(8);
+
+        {
+            let mut stream = sqlx::raw_sql(AssertSqlSafe(batch_sql)).fetch_many(&mut *db);
+            let mut set = 0usize;
+            while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let Either::Right(row) = item? else {
+                    set += 1;
+                    continue;
+                };
+                match set {
+                    0 => {
+                        let (id, name): (i32, String) = FromRow::from_row(&row)?;
+                        teams.insert(
+                            id,
+                            Team {
+                                id,
+                                name,
+                                debaters: String::new(),
+                            },
+                        );
+                    }
+                    1 => {
+                        let (id, name): (i32, String) = FromRow::from_row(&row)?;
+                        if let Some(team) = teams.get_mut(&id) {
+                            if !team.debaters.is_empty() {
+                                team.debaters.push_str(", ");
+                            }
+                            team.debaters.push_str(&name);
+                        }
+                    }
+                    2 => {
+                        let (id, name, chair): (i32, String, i64) = FromRow::from_row(&row)?;
+                        judges_by_round.entry(id).or_default().push(Judge {
+                            name,
+                            is_chair: chair != 0,
+                        });
+                    }
+                    3 => pair_rows.push(FromRow::from_row(&row)?),
+                    4 => byes.push(row.try_get(0)?),
+                    5 => checked.push(row.try_get(0)?),
+                    6 => nav_numbers.push(row.try_get(0)?),
+                    _ => {}
+                }
+            }
+        }
+        pair_rows.sort_by(|left, right| left.3.cmp(&right.3));
+        let rows: Vec<Assignment> = pair_rows
+            .into_iter()
+            .map(|(id, government, opposition, _, room)| Assignment {
+                government,
+                opposition,
+                room,
+                judges: judges_by_round.remove(&id).unwrap_or_default(),
+            })
             .collect();
-        let byes: Vec<_> = sqlx::query_scalar::<_, i32>(
-            "SELECT bye_team_id FROM tab_bye WHERE round_number = ? ORDER BY id",
-        )
-        .bind(round)
-        .fetch_all(&mut *db)
-        .await?;
+        let mut paired: HashSet<i32> = HashSet::with_capacity(rows.len() * 2 + byes.len());
+        for row in &rows {
+            paired.insert(row.government);
+            paired.insert(row.opposition);
+        }
         paired.extend(byes.iter().copied());
-        let checked = sqlx::query_scalar::<_, i32>(
-            "SELECT id FROM tab_team WHERE checked_in = TRUE ORDER BY id",
-        )
-        .fetch_all(&mut *db)
-        .await?;
         let unpaired: Vec<_> = checked
             .into_iter()
             .filter(|id| !paired.contains(id))
@@ -137,6 +253,7 @@ async fn pairings(
             unpaired,
             rows,
             teams,
+            nav_numbers,
         )
     } else {
         let size = sqlx::query_scalar::<_, i64>(
@@ -147,7 +264,20 @@ async fn pairings(
         .bind(round)
         .fetch_one(&mut *db)
         .await?;
-        (size, Vec::new(), Vec::new(), Vec::new(), HashMap::new())
+        let numbers = sqlx::query_scalar::<_, i32>(
+            "SELECT DISTINCT round_number FROM tab_round WHERE round_number <= ? ORDER BY round_number",
+        )
+        .bind(current)
+        .fetch_all(&mut *db)
+        .await?;
+        (
+            size,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            numbers,
+        )
     };
     let round_pairing: Vec<_> = rows
         .into_iter()
@@ -158,8 +288,13 @@ async fn pairings(
             }
         })
         .collect();
-    let shell = legacy_html::shell(db, actor, &path).await?;
-    let navigation = navigation(db, &settings).await?;
+    let shell = legacy_html::shell_from_parts(db, actor, &path, &settings, shell_flags).await?;
+    let navigation = context! {
+        pairing_round_numbers => nav_numbers,
+        current_round_number => current,
+        varsity_outrounds_available => nav_var,
+        novice_outrounds_available => nav_nov,
+    };
     Ok(legacy_html::render(
         "public/pairing_display.html",
         shell,
@@ -174,31 +309,6 @@ async fn pairings(
     ))
 }
 
-pub async fn navigation(
-    db: &mut MySqlConnection,
-    settings: &Settings,
-) -> Result<minijinja::Value, sqlx::Error> {
-    let current = settings.integer("cur_round", 1).saturating_sub(1);
-    let numbers = sqlx::query_scalar::<_, i32>(
-        "SELECT DISTINCT round_number FROM tab_round WHERE round_number <= ? ORDER BY round_number",
-    )
-    .bind(current)
-    .fetch_all(&mut *db)
-    .await?;
-    let (varsity, novice) = sqlx::query_as::<_, (bool, bool)>(
-        "SELECT EXISTS(SELECT 1 FROM tab_outround WHERE type_of_round = 0 AND num_teams >= ?),
-                EXISTS(SELECT 1 FROM tab_outround WHERE type_of_round = 1 AND num_teams >= ?)",
-    )
-    .bind(settings.integer("var_teams_visible", 256))
-    .bind(settings.integer("nov_teams_visible", 256))
-    .fetch_one(db)
-    .await?;
-    Ok(context! {
-        pairing_round_numbers => numbers, current_round_number => current,
-        varsity_outrounds_available => varsity, novice_outrounds_available => novice,
-    })
-}
-
 async fn has_inrounds(db: &mut MySqlConnection) -> Result<bool, sqlx::Error> {
     let exists = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM tab_round)")
         .fetch_one(db)
@@ -206,90 +316,11 @@ async fn has_inrounds(db: &mut MySqlConnection) -> Result<bool, sqlx::Error> {
     Ok(exists != 0)
 }
 
-pub async fn paired_teams(
-    db: &mut MySqlConnection,
-    members_public: bool,
-) -> Result<HashMap<i32, Team>, sqlx::Error> {
-    let mut teams = HashMap::new();
-    for (id, name) in sqlx::query_as::<_, (i32, String)>("SELECT id, name FROM tab_team")
-        .fetch_all(&mut *db)
-        .await?
-    {
-        teams.insert(
-            id,
-            Team {
-                id,
-                name,
-                debaters: String::new(),
-            },
-        );
-    }
-    if !members_public {
-        return Ok(teams);
-    }
-    for (id, name) in sqlx::query_as::<_, (i32, String)>(
-        "SELECT m.team_id, d.name FROM tab_team_debaters m
-         JOIN tab_debater d ON d.id = m.debater_id ORDER BY m.team_id, d.name",
-    )
-    .fetch_all(db)
-    .await?
-    {
-        if let Some(team) = teams.get_mut(&id) {
-            if !team.debaters.is_empty() {
-                team.debaters.push_str(", ");
-            }
-            team.debaters.push_str(&name);
-        }
-    }
-    Ok(teams)
-}
-
 struct Assignment {
     government: i32,
     opposition: i32,
     room: Option<String>,
     judges: Vec<Judge>,
-}
-
-async fn assigned_pairs(
-    db: &mut MySqlConnection,
-    number: i32,
-) -> Result<Vec<Assignment>, sqlx::Error> {
-    let mut judges_by_round: HashMap<_, Vec<_>> = HashMap::new();
-    for (id, name, chair) in sqlx::query_as::<_, (i32, String, i64)>(
-        "SELECT r.id, j.name, COALESCE(j.id = r.chair_id, 0)
-         FROM tab_round r JOIN tab_round_judges m ON m.round_id = r.id
-         JOIN tab_judge j ON j.id = m.judge_id
-         WHERE r.round_number = ? ORDER BY r.id, j.name",
-    )
-    .bind(number)
-    .fetch_all(&mut *db)
-    .await?
-    {
-        judges_by_round.entry(id).or_default().push(Judge {
-            name,
-            is_chair: chair != 0,
-        });
-    }
-    let mut rows = sqlx::query_as::<_, (i32, i32, i32, String, Option<String>)>(
-        "SELECT r.id, r.gov_team_id, r.opp_team_id, government.name, room.name
-         FROM tab_round r JOIN tab_team government ON government.id = r.gov_team_id
-         LEFT JOIN tab_room room ON room.id = r.room_id
-         WHERE r.round_number = ? ORDER BY r.id",
-    )
-    .bind(number)
-    .fetch_all(db)
-    .await?;
-    rows.sort_by(|left, right| left.3.cmp(&right.3));
-    Ok(rows
-        .into_iter()
-        .map(|(id, government, opposition, _, room)| Assignment {
-            government,
-            opposition,
-            room,
-            judges: judges_by_round.remove(&id).unwrap_or_default(),
-        })
-        .collect())
 }
 
 pub async fn missing(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
@@ -306,7 +337,7 @@ async fn missing_ballots(db: &mut MySqlConnection, actor: Actor) -> Result<Respo
     }
     let round = settings.integer("cur_round", 1).saturating_sub(1);
     let mut rows = sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
-        "SELECT government.name, opposition.name, chair.name, room.name
+        "SELECT STRAIGHT_JOIN government.name, opposition.name, chair.name, room.name
          FROM tab_round r JOIN tab_team government ON government.id = r.gov_team_id
          JOIN tab_team opposition ON opposition.id = r.opp_team_id
          LEFT JOIN tab_judge chair ON chair.id = r.chair_id

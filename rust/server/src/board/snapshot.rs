@@ -4,7 +4,7 @@ use aws_lc_rs::digest;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
 
 use crate::render::legacy_html::DjangoJson;
 
@@ -92,14 +92,14 @@ async fn capture_selection(
 ) -> Result<BTreeMap<i32, Snapshot>, sqlx::Error> {
     let query = if let Some((condition, _)) = prelim {
         format!(
-            "SELECT r.id, g.id, g.name, o.id, o.name, m.id, m.name, r.chair_id, r.victor,
+            "SELECT STRAIGHT_JOIN r.id, g.id, g.name, o.id, o.name, m.id, m.name, r.chair_id, r.victor,
                     r.round_number, NULL, NULL, NULL
          FROM tab_round r JOIN tab_team g ON g.id = r.gov_team_id
          JOIN tab_team o ON o.id = r.opp_team_id LEFT JOIN tab_room m ON m.id = r.room_id
          WHERE {condition} ORDER BY r.id"
         )
     } else {
-        "SELECT r.id, g.id, g.name, o.id, o.name, m.id, m.name, r.chair_id, r.victor,
+        "SELECT STRAIGHT_JOIN r.id, g.id, g.name, o.id, o.name, m.id, m.name, r.chair_id, r.victor,
                     r.num_teams, r.type_of_round, r.choice, r.sidelock
          FROM tab_outround r JOIN tab_team g ON g.id = r.gov_team_id
          JOIN tab_team o ON o.id = r.opp_team_id LEFT JOIN tab_room m ON m.id = r.room_id
@@ -595,6 +595,42 @@ pub async fn record(
     Ok(())
 }
 
+pub async fn record_many(
+    db: &mut MySqlConnection,
+    model: &'static str,
+    user: i32,
+    entries: &[(i32, &'static str, String, String)],
+) -> Result<(), sqlx::Error> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let content_type_id: i32 = sqlx::query_scalar(
+        "SELECT id FROM django_content_type WHERE app_label = 'tab' AND model = ?",
+    )
+    .bind(model)
+    .fetch_one(&mut *db)
+    .await?;
+    for chunk in entries.chunks(200) {
+        let mut insert = QueryBuilder::<MySql>::new(
+            "INSERT INTO tab_auditevent \
+             (object_id, event_type, created_at, object_repr, changes, note, content_type_id, user_id) ",
+        );
+        insert.push_values(chunk, |mut values, (id, event_type, reference, changes)| {
+            values
+                .push_bind(*id)
+                .push_bind(*event_type)
+                .push("UTC_TIMESTAMP(6)")
+                .push_bind(reference)
+                .push_bind(changes)
+                .push_bind("")
+                .push_bind(content_type_id)
+                .push_bind(user);
+        });
+        insert.build().execute(&mut *db).await?;
+    }
+    Ok(())
+}
+
 pub async fn audit_pairings(
     db: &mut MySqlConnection,
     before: &BTreeMap<i32, Snapshot>,
@@ -602,6 +638,7 @@ pub async fn audit_pairings(
     user: i32,
     source: &'static str,
 ) -> Result<(), sqlx::Error> {
+    let mut entries = Vec::new();
     for &id in before
         .keys()
         .chain(after.keys().filter(|id| !before.contains_key(id)))
@@ -627,8 +664,13 @@ pub async fn audit_pairings(
                 )
             };
             let changes = json!({"public": {"source": source, "before": old, "after": new}});
-            record(db, "outround", id, user, reference, changes, old.is_none()).await?;
+            entries.push((
+                id,
+                if old.is_none() { "create" } else { "edit" },
+                reference,
+                changes.to_string(),
+            ));
         }
     }
-    Ok(())
+    record_many(db, "outround", user, &entries).await
 }

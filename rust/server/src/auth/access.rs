@@ -16,9 +16,34 @@ use crate::{
     private, unavailable,
 };
 
+async fn actor_and_wizard(
+    app: &App,
+    headers: &HeaderMap,
+) -> Result<(Actor, Option<bool>), SessionError> {
+    let Some(key) = cookie(headers, "sessionid") else {
+        return Ok((Actor::Anonymous, None));
+    };
+    if crate::auth::native_session::is_native_key(key) {
+        let mut db = app.db.acquire().await.map_err(|_| SessionError::Database)?;
+        let (actor, wizard) = crate::auth::native_session::actor_with_wizard(&mut db, key)
+            .await
+            .map_err(|_| SessionError::Database)?;
+        return Ok((actor, Some(wizard)));
+    }
+    let actor = actor(&app.db, headers, app.django_secret.as_deref()).await?;
+    Ok((actor, None))
+}
+
+async fn check_wizard(app: &App, cached: Option<bool>) -> Result<bool, sqlx::Error> {
+    match cached {
+        Some(done) => Ok(done),
+        None => wizard_complete(app).await,
+    }
+}
+
 pub async fn public_api(State(app): State<App>, request: Request, next: Next) -> Response {
-    let actor = match actor(&app.db, request.headers(), app.django_secret.as_deref()).await {
-        Ok(actor) => actor,
+    let (actor, wizard) = match actor_and_wizard(&app, request.headers()).await {
+        Ok(found) => found,
         Err(error) => return error.response(),
     };
     match actor {
@@ -43,7 +68,7 @@ pub async fn public_api(State(app): State<App>, request: Request, next: Next) ->
         Actor::User {
             superuser: true, ..
         } => {
-            let Ok(completed) = wizard_complete(&app).await else {
+            let Ok(completed) = check_wizard(&app, wizard).await else {
                 return unavailable();
             };
             if completed {
@@ -134,11 +159,21 @@ pub async fn public_tournament(
     }
 }
 
-pub async fn staff_settings(State(app): State<App>, mut request: Request, next: Next) -> Response {
-    let actor = match actor(&app.db, request.headers(), app.django_secret.as_deref()).await {
-        Ok(actor) => actor,
+pub async fn staff_settings(State(app): State<App>, request: Request, next: Next) -> Response {
+    let (actor, wizard) = match actor_and_wizard(&app, request.headers()).await {
+        Ok(found) => found,
         Err(error) => return error.response(),
     };
+    authorize_staff_settings(app, actor, wizard, request, next).await
+}
+
+async fn authorize_staff_settings(
+    app: App,
+    actor: Actor,
+    wizard: Option<bool>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     match actor {
         Actor::Anonymous => {
             let mut target = "/public/login/?next=".to_string();
@@ -153,7 +188,7 @@ pub async fn staff_settings(State(app): State<App>, mut request: Request, next: 
         Actor::User {
             superuser: true, ..
         } if request.uri().path() != "/setup/start-tournament/" => {
-            match wizard_complete(&app).await {
+            match check_wizard(&app, wizard).await {
                 Ok(true) => {}
                 Ok(false) => return found("/setup/start-tournament/"),
                 Err(_) => return unavailable(),
@@ -305,7 +340,7 @@ pub async fn admin_actor(
     headers: &axum::http::HeaderMap,
     path: &str,
 ) -> Result<Actor, Box<Response>> {
-    let actor = actor(&app.db, headers, app.django_secret.as_deref())
+    let (actor, wizard) = actor_and_wizard(app, headers)
         .await
         .map_err(|error| Box::new(error.response()))?;
     let denied = match actor {
@@ -326,7 +361,7 @@ pub async fn admin_actor(
             staff: true,
             superuser: true,
             ..
-        } => match wizard_complete(app).await {
+        } => match check_wizard(app, wizard).await {
             Ok(true) => return Ok(actor),
             Ok(false) => found("/setup/start-tournament/"),
             Err(_) => unavailable(),
@@ -679,8 +714,8 @@ pub async fn checkins(State(app): State<App>, mut request: Request, next: Next) 
 
 /// The router that uses this middleware contains only roster data entry routes.
 pub async fn data_entry(State(app): State<App>, mut request: Request, next: Next) -> Response {
-    let actor = match actor(&app.db, request.headers(), app.django_secret.as_deref()).await {
-        Ok(actor) => actor,
+    let (actor, wizard) = match actor_and_wizard(&app, request.headers()).await {
+        Ok(found) => found,
         Err(error) => return error.response(),
     };
     match actor {
@@ -692,7 +727,7 @@ pub async fn data_entry(State(app): State<App>, mut request: Request, next: Next
         },
         Actor::User {
             superuser: true, ..
-        } => match wizard_complete(&app).await {
+        } => match check_wizard(&app, wizard).await {
             Ok(true) => {}
             Ok(false) => return found("/setup/start-tournament/"),
             Err(_) => return unavailable(),
@@ -733,8 +768,8 @@ pub async fn staff_or_board(State(app): State<App>, mut request: Request, next: 
                     | "/forum_post"
             )
         );
-    let actor = match actor(&app.db, request.headers(), app.django_secret.as_deref()).await {
-        Ok(actor) => actor,
+    let (actor, wizard) = match actor_and_wizard(&app, request.headers()).await {
+        Ok(found) => found,
         Err(error) => return error.response(),
     };
     if matches!(actor, Actor::User { board: true, .. }) {
@@ -751,7 +786,7 @@ pub async fn staff_or_board(State(app): State<App>, mut request: Request, next: 
     if !allowed {
         return access_denied();
     }
-    staff_settings(State(app), request, next).await
+    authorize_staff_settings(app, actor, wizard, request, next).await
 }
 
 #[cfg(test)]

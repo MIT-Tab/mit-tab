@@ -58,11 +58,21 @@ pub(crate) async fn issue(
 }
 
 pub async fn actor(db: &mut MySqlConnection, token: &str) -> Result<Actor, sqlx::Error> {
-    let row = sqlx::query_as::<_, (i32, String, Vec<u8>, bool, bool, i64)>(
+    actor_with_wizard(db, token).await.map(|(actor, _)| actor)
+}
+
+pub(crate) async fn actor_with_wizard(
+    db: &mut MySqlConnection,
+    token: &str,
+) -> Result<(Actor, bool), sqlx::Error> {
+    let row = sqlx::query_as::<_, (i32, String, Vec<u8>, bool, bool, i64, Option<String>)>(
         "SELECT u.id, u.password, s.password_hash, u.is_staff, u.is_superuser,
                 EXISTS(SELECT 1 FROM auth_user_groups membership
                        JOIN auth_group g ON g.id = membership.group_id
-                       WHERE membership.user_id = u.id AND g.name = 'APDA Board')
+                       WHERE membership.user_id = u.id AND g.name = 'APDA Board'),
+                (SELECT COALESCE(value_string, CAST(value AS CHAR))
+                 FROM tab_tabsettings WHERE `key` = 'start_tournament_wizard_completed'
+                 ORDER BY id LIMIT 1)
          FROM mittab_rust_session s JOIN auth_user u ON u.id = s.user_id
          WHERE s.token_hash = ? AND s.expires_at > UTC_TIMESTAMP(6) AND u.is_active = TRUE",
     )
@@ -70,17 +80,26 @@ pub async fn actor(db: &mut MySqlConnection, token: &str) -> Result<Actor, sqlx:
     .fetch_optional(db)
     .await?;
     Ok(match row {
-        Some((id, password, fingerprint, staff, superuser, board))
+        Some((id, password, fingerprint, staff, superuser, board, wizard))
             if hash(&password).as_ref() == fingerprint =>
         {
-            Actor::User {
-                id,
-                board: board != 0,
-                staff,
-                superuser,
-            }
+            let wizard_done = wizard.is_none_or(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+            (
+                Actor::User {
+                    id,
+                    board: board != 0,
+                    staff,
+                    superuser,
+                },
+                wizard_done,
+            )
         }
-        _ => Actor::Anonymous,
+        _ => (Actor::Anonymous, true),
     })
 }
 

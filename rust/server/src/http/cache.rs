@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -12,12 +12,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
 };
-use sqlx::{MySql, MySqlConnection, QueryBuilder};
+use sqlx::{AssertSqlSafe, MySqlConnection, Row};
 use tokio::sync::watch;
 
-use crate::{
-    App, auth::legacy_session::Actor, db::settings::Settings, public::publication, unavailable,
-};
+use crate::{App, auth::legacy_session::Actor, unavailable};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Page {
@@ -65,7 +63,7 @@ const OUTROUND_PAIRINGS: Dependency = (
     "tab_outround",
     "id, num_teams, type_of_round, chair_id, gov_team_id, opp_team_id, room_id, sidelock, choice",
 );
-const BRACKET_REVISION: &str = "COALESCE((SELECT a.id FROM tab_auditevent a
+pub(crate) const BRACKET_REVISION: &str = "COALESCE((SELECT a.id FROM tab_auditevent a
     JOIN django_content_type t ON t.id = a.content_type_id
     WHERE t.app_label = 'tab' AND t.model = 'outround'
       AND a.changes->>'$.public.source' IN ('board correction', 'staff elimination pairing', 'board pairing')
@@ -77,10 +75,10 @@ const SCORES: Dependency = (
     "id, debater_id, round_id, speaks, ranks, debater_role",
 );
 // Ballot scores are the largest input to the rankings cache. Streaming BIT_XOR
-// over fixed-width SHA-256 digests avoids any row-count cap or aggregation memory cliff.
-const SCORE_VERSION: &str = "(SELECT BIT_XOR(UNHEX(SHA2(
-    CONCAT_WS(':', id, debater_id, round_id, speaks, ranks, COALESCE(HEX(debater_role), '~')),
-    256))) FROM tab_roundstats)";
+// over fixed-width 128-bit MD5 digests avoids any row-count cap or aggregation cliff.
+const SCORE_VERSION: &str = "(SELECT BIT_XOR(UNHEX(MD5(
+    CONCAT_WS(':', id, debater_id, round_id, speaks, ranks, COALESCE(HEX(debater_role), '~'))
+))) FROM tab_roundstats)";
 const SCHOOLS: Dependency = ("tab_school", "id, name");
 const JUDGES: Dependency = ("tab_judge", "id, name");
 const ROOMS: Dependency = ("tab_room", "id, name");
@@ -280,24 +278,42 @@ impl Page {
     async fn version(self, db: &mut MySqlConnection) -> Result<Vec<u8>, sqlx::Error> {
         // Each input contributes a fixed-width digest. Including primary keys
         // keeps distinct rows distinct even when all their display values match.
-        let mut query = QueryBuilder::<MySql>::new("SELECT CONCAT(");
-        let mut inputs = query.separated(", ");
+        // Static table/column identifiers let us use raw_sql (text protocol),
+        // skipping COM_STMT_PREPARE overhead on cold connections.
+        let mut sql = String::with_capacity(2048);
+        sql.push_str("SELECT CONCAT(");
+        let mut first = true;
+        fn push_input(sql: &mut String, first: &mut bool, part: &str) {
+            if !*first {
+                sql.push_str(", ");
+            }
+            *first = false;
+            sql.push_str(part);
+        }
         for &(table, columns) in self.dependencies() {
             if table == SCORES.0 {
-                inputs.push(SCORE_VERSION);
+                push_input(&mut sql, &mut first, SCORE_VERSION);
             } else {
-                inputs.push(format!(
-                    "(SELECT BIT_XOR(UNHEX(SHA2(JSON_ARRAY({columns}), 256))) FROM {table})"
-                ));
+                if !first {
+                    sql.push_str(", ");
+                }
+                first = false;
+                sql.push_str("(SELECT BIT_XOR(UNHEX(MD5(JSON_ARRAY(");
+                sql.push_str(columns);
+                sql.push_str(")))) FROM ");
+                sql.push_str(table);
+                sql.push(')');
             }
         }
         if matches!(self, Self::Outrounds(_)) {
             // Pairing a stage or correcting a bracket on Board refreshes public
             // results. The audit rows also let other processes detect it.
-            inputs.push(BRACKET_REVISION);
+            push_input(&mut sql, &mut first, BRACKET_REVISION);
         }
         if matches!(self, Self::Home) {
-            inputs.push(
+            push_input(
+                &mut sql,
+                &mut first,
                 "COALESCE((SELECT allow_new_registrations AND
                     (new_registrations_open_at IS NULL OR new_registrations_open_at <= UTC_TIMESTAMP(6)) AND
                     (new_registrations_close_at IS NULL OR new_registrations_close_at > UTC_TIMESTAMP(6))
@@ -307,28 +323,52 @@ impl Page {
         if matches!(self, Self::Teams | Self::Judges) {
             // The roster navigation depends on whether pairings exist and on the
             // largest outround in each division, independent of pairing details.
-            inputs.push("EXISTS(SELECT 1 FROM tab_round)");
-            inputs.push(
-                "(SELECT UNHEX(SHA2(JSON_ARRAY(MAX(CASE WHEN type_of_round = 0 THEN num_teams END),
-                                               MAX(CASE WHEN type_of_round = 1 THEN num_teams END)), 256))
+            push_input(&mut sql, &mut first, "EXISTS(SELECT 1 FROM tab_round)");
+            push_input(
+                &mut sql,
+                &mut first,
+                "(SELECT UNHEX(MD5(JSON_ARRAY(MAX(CASE WHEN type_of_round = 0 THEN num_teams END),
+                                              MAX(CASE WHEN type_of_round = 1 THEN num_teams END))))
                           FROM tab_outround)",
             );
         }
         if matches!(self, Self::LiveResults) {
-            inputs.push("UTC_DATE()");
+            push_input(&mut sql, &mut first, "UTC_DATE()");
+            push_input(
+                &mut sql,
+                &mut first,
+                "(SELECT IF(
+                    tot >= 1 AND cnt > 0 AND done = cnt AND max_ts IS NOT NULL
+                        AND TIMESTAMPDIFF(SECOND, max_ts, UTC_TIMESTAMP(6)) >= 10800,
+                    1, 0)
+                  FROM (
+                    SELECT COALESCE(
+                        (SELECT COALESCE(CAST(NULLIF(TRIM(value_string), '') AS SIGNED), value)
+                         FROM tab_tabsettings WHERE `key` = 'tot_rounds' ORDER BY id LIMIT 1),
+                        0
+                    ) AS tot
+                  ) s
+                  CROSS JOIN (
+                    SELECT COUNT(*) AS cnt,
+                           COUNT(CASE WHEN victor <> 0 AND result_entered_at IS NOT NULL THEN 1 END) AS done,
+                           MAX(result_entered_at) AS max_ts
+                    FROM tab_round
+                    WHERE round_number = COALESCE(
+                        (SELECT COALESCE(CAST(NULLIF(TRIM(value_string), '') AS SIGNED), value)
+                         FROM tab_tabsettings WHERE `key` = 'tot_rounds' ORDER BY id LIMIT 1),
+                        0
+                    )
+                  ) r)",
+            );
         }
-        query.push(")");
-        let version: Option<Vec<u8>> = query.build_query_scalar().fetch_one(&mut *db).await?;
-        let mut version = version.ok_or_else(|| {
+        sql.push(')');
+        let row = sqlx::raw_sql(AssertSqlSafe(sql))
+            .fetch_one(&mut *db)
+            .await?;
+        let version: Option<Vec<u8>> = row.try_get(0)?;
+        let version = version.ok_or_else(|| {
             sqlx::Error::Protocol("Public cache inputs exceeded the aggregate limit".into())
         })?;
-        if matches!(self, Self::LiveResults) {
-            let settings = Settings::load(db, &["tot_rounds"]).await?;
-            let completed_at = publication::completion_time(db, &settings).await?;
-            version.push(u8::from(completed_at.is_some_and(|completed| {
-                chrono::Utc::now().signed_duration_since(completed) >= chrono::TimeDelta::hours(3)
-            })));
-        }
         Ok(version)
     }
 }
@@ -407,7 +447,7 @@ struct RenderFlightGuard {
 
 impl Drop for RenderFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.0.lock() {
+        if let Ok(mut cache) = self.cache.0.write() {
             cache.render_in_flight.remove(&self.key);
         }
         let _ = self.done.send(true);
@@ -422,7 +462,7 @@ struct VersionFlightGuard {
 
 impl Drop for VersionFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.0.lock() {
+        if let Ok(mut cache) = self.cache.0.write() {
             cache.version_in_flight.remove(&self.page);
         }
         let _ = self.done.send(true);
@@ -477,17 +517,17 @@ impl CacheState {
 }
 
 #[derive(Default)]
-pub struct PublicCache(Mutex<CacheState>);
+pub struct PublicCache(RwLock<CacheState>);
 
 impl PublicCache {
     pub fn evict(&self, page: Page) {
-        if let Ok(mut cache) = self.0.lock() {
+        if let Ok(mut cache) = self.0.write() {
             cache.evict_page_locked(page);
         }
     }
 
     pub fn evict_all(&self) {
-        if let Ok(mut cache) = self.0.lock() {
+        if let Ok(mut cache) = self.0.write() {
             cache.entries.clear();
             cache.total_body_bytes = 0;
             cache.brackets.clear();
@@ -512,7 +552,7 @@ impl PublicCache {
                     | Page::StaffSpeakerRankings
             )
         }
-        if let Ok(mut cache) = self.0.lock() {
+        if let Ok(mut cache) = self.0.write() {
             let mut pages: Vec<Page> = vec![
                 Page::Pairings(None),
                 Page::MissingBallots,
@@ -556,7 +596,7 @@ impl PublicCache {
     }
 
     pub fn clear_bracket_data(&self) {
-        if let Ok(mut cache) = self.0.lock() {
+        if let Ok(mut cache) = self.0.write() {
             cache.brackets.clear();
         }
     }
@@ -567,14 +607,14 @@ impl PublicCache {
         render: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
         let now = Instant::now();
-        if let Ok(cache) = self.0.lock()
+        if let Ok(cache) = self.0.read()
             && let Some(entry) = cache.brackets.get(&key).filter(|entry| entry.expires > now)
         {
             return entry.data.clone();
         }
 
         let data = render();
-        if let Ok(mut cache) = self.0.lock() {
+        if let Ok(mut cache) = self.0.write() {
             const MAX_BRACKETS: usize = 32;
             const MAX_BRACKET_BYTES: usize = 1024 * 1024;
             if key.len() <= MAX_BRACKET_BYTES
@@ -599,12 +639,12 @@ impl PublicCache {
     }
 
     fn generation(&self, page: Page) -> Option<(u64, u64)> {
-        self.0.lock().ok().map(|cache| cache.generation(page))
+        self.0.read().ok().map(|cache| cache.generation(page))
     }
 
     fn has_entry(&self, key: &Key) -> bool {
         self.0
-            .lock()
+            .read()
             .is_ok_and(|cache| cache.entries.contains_key(key))
     }
 
@@ -617,7 +657,7 @@ impl PublicCache {
         if revalidate_window.is_zero() {
             return None;
         }
-        let cache = self.0.lock().ok()?;
+        let cache = self.0.read().ok()?;
         let entry = cache.entries.get(key)?;
         if entry.fresh_until > now
             && now.saturating_duration_since(entry.verified_at) < revalidate_window
@@ -637,7 +677,7 @@ impl PublicCache {
         if revalidate_window.is_zero() {
             return None;
         }
-        let cache = self.0.lock().ok()?;
+        let cache = self.0.read().ok()?;
         let (version, verified_at) = cache.verified_versions.get(&page)?;
         (now.saturating_duration_since(*verified_at) < revalidate_window)
             .then(|| (version.clone(), *verified_at))
@@ -650,7 +690,7 @@ impl PublicCache {
         version: Vec<u8>,
         verified_at: Instant,
     ) {
-        if let Ok(mut cache) = self.0.lock()
+        if let Ok(mut cache) = self.0.write()
             && cache.generation(page) == generation
         {
             cache.verified_versions.insert(page, (version, verified_at));
@@ -658,7 +698,7 @@ impl PublicCache {
     }
 
     fn begin_version_flight(self: &Arc<Self>, page: Page) -> Flight<VersionFlightGuard> {
-        let Ok(mut cache) = self.0.lock() else {
+        let Ok(mut cache) = self.0.write() else {
             let (done, _) = watch::channel(false);
             return Flight::Leader(VersionFlightGuard {
                 cache: self.clone(),
@@ -679,7 +719,7 @@ impl PublicCache {
     }
 
     fn begin_render_flight(self: &Arc<Self>, key: &Key) -> Flight<RenderFlightGuard> {
-        let Ok(mut cache) = self.0.lock() else {
+        let Ok(mut cache) = self.0.write() else {
             let (done, _) = watch::channel(false);
             return Flight::Leader(RenderFlightGuard {
                 cache: self.clone(),
@@ -700,7 +740,7 @@ impl PublicCache {
     }
 
     fn get(&self, key: &Key, version: &[u8], verified_at: Instant) -> Lookup {
-        let Ok(mut cache) = self.0.lock() else {
+        let Ok(mut cache) = self.0.write() else {
             return Lookup::Miss;
         };
         let Some(entry) = cache.entries.get_mut(key) else {
@@ -720,7 +760,7 @@ impl PublicCache {
     fn insert(&self, key: Key, generation: (u64, u64), entry: Entry) {
         const MAX_ENTRIES: usize = 128;
         const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
-        let Ok(mut cache) = self.0.lock() else {
+        let Ok(mut cache) = self.0.write() else {
             return;
         };
         if cache.generation(key.page) != generation {
@@ -744,14 +784,6 @@ impl PublicCache {
         cache.total_body_bytes = cache.total_body_bytes.saturating_add(incoming_bytes);
         cache.entries.insert(key, entry);
     }
-}
-
-pub async fn bracket_revision(db: &mut MySqlConnection) -> Result<i64, sqlx::Error> {
-    QueryBuilder::<MySql>::new("SELECT ")
-        .push(BRACKET_REVISION)
-        .build_query_scalar()
-        .fetch_one(db)
-        .await
 }
 
 pub async fn render(

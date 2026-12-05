@@ -1,4 +1,13 @@
-use std::{borrow::Cow, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+static SENTRY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 use axum::{
     extract::{MatchedPath, Request},
@@ -69,10 +78,17 @@ pub fn init() -> Option<ClientInitGuard> {
     options.dsn = Some(dsn);
     options.environment = environment;
     options.release = release;
-    Some(sentry::init(options))
+    let guard = sentry::init(options);
+    SENTRY_ACTIVE.store(true, Ordering::Release);
+    Some(guard)
 }
 
 pub async fn request(request: Request, next: Next) -> Response {
+    let sentry_active = SENTRY_ACTIVE.load(Ordering::Acquire);
+    let diagnostics_active = crate::integrations::diagnostics::enabled();
+    if !sentry_active && !diagnostics_active {
+        return next.run(request).await;
+    }
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -82,9 +98,10 @@ pub async fn request(request: Request, next: Next) -> Response {
     };
     let started = crate::integrations::diagnostics::start();
     let method = request.method().to_string();
-    if !sentry::Hub::current()
-        .client()
-        .is_some_and(|client| client.is_enabled())
+    if !sentry_active
+        || !sentry::Hub::current()
+            .client()
+            .is_some_and(|client| client.is_enabled())
     {
         let response = next.run(request).await;
         crate::integrations::diagnostics::record(started, &method, &route, response.status());

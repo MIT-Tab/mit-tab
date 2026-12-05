@@ -33,6 +33,10 @@ struct Timing {
     milliseconds: u128,
 }
 
+pub fn enabled() -> bool {
+    *ENABLED
+}
+
 pub fn start() -> Option<Instant> {
     (*ENABLED).then(Instant::now)
 }

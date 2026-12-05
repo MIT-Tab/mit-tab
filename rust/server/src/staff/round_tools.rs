@@ -509,38 +509,61 @@ const STATS_PATH: &str = "/pairings/round_stats/";
 
 async fn stats(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
     let result = async {
-        let mut db = app.db.begin().await?;
+        let mut db = app.db.acquire().await?;
+        let batch_sql = format!(
+            "SELECT round_number, victor FROM tab_round;
+             SELECT r.round_number, CAST(s.speaks AS CHAR)
+                 FROM tab_roundstats s JOIN tab_round r ON r.id = s.round_id WHERE s.speaks IS NOT NULL;
+             SELECT type_of_round, num_teams, victor FROM tab_outround;
+             {}",
+            legacy_html::SHELL_QUERY
+        );
         let mut overall = Sample::default();
         let mut prelim = BTreeMap::<i32, Sample>::new();
-        let rounds = sqlx::query_as::<_, (i32, i32)>("SELECT round_number, victor FROM tab_round")
-            .fetch_all(&mut *db)
-            .await?;
-        for (round, winner) in rounds {
-            prelim.entry(round).or_default().add(winner);
-            overall.add(winner);
-        }
-        let scores = sqlx::query_as::<_, (i32, String)>(
-            "SELECT r.round_number, CAST(s.speaks AS CHAR)
-             FROM tab_roundstats s JOIN tab_round r ON r.id = s.round_id WHERE s.speaks IS NOT NULL",
-        )
-        .fetch_all(&mut *db)
-        .await?;
-        for (round, score) in scores {
-            let score = score.parse::<f64>().expect("stored decimal speaker score");
-            overall.speaks.push(score);
-            prelim.entry(round).or_default().speaks.push(score);
-        }
         let mut out = BTreeMap::<(i32, i32), Sample>::new();
-        for (division, stage, winner) in sqlx::query_as::<_, (i32, i32, i32)>(
-            "SELECT type_of_round, num_teams, victor FROM tab_outround",
-        )
-        .fetch_all(&mut *db)
-        .await?
+        let mut setting_rows = Vec::with_capacity(8);
+        let mut shell_flags: Option<legacy_html::ShellFlags> = None;
         {
-            out.entry((division, stage)).or_default().add(winner);
+            use sqlx::{AssertSqlSafe, Either, FromRow};
+            let mut stream = sqlx::raw_sql(AssertSqlSafe(batch_sql)).fetch_many(&mut *db);
+            let mut set = 0usize;
+            while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let Either::Right(row) = item? else {
+                    set += 1;
+                    continue;
+                };
+                match set {
+                    0 => {
+                        let (round, winner): (i32, i32) = FromRow::from_row(&row)?;
+                        prelim.entry(round).or_default().add(winner);
+                        overall.add(winner);
+                    }
+                    1 => {
+                        let (round, score): (i32, String) = FromRow::from_row(&row)?;
+                        let score = score.parse::<f64>().expect("stored decimal speaker score");
+                        overall.speaks.push(score);
+                        prelim.entry(round).or_default().speaks.push(score);
+                    }
+                    2 => {
+                        let (division, stage, winner): (i32, i32, i32) = FromRow::from_row(&row)?;
+                        out.entry((division, stage)).or_default().add(winner);
+                    }
+                    3 => setting_rows.push(FromRow::from_row(&row)?),
+                    4 => shell_flags = Some(FromRow::from_row(&row)?),
+                    _ => {}
+                }
+            }
         }
-        let shell = legacy_html::shell(&mut db, actor, STATS_PATH).await?;
-        db.commit().await?;
+        let settings = crate::db::settings::Settings::from_rows(setting_rows);
+        let shell = legacy_html::shell_from_parts(
+            &mut db,
+            actor,
+            STATS_PATH,
+            &settings,
+            shell_flags.unwrap_or((false, -1, -1, false, false, false)),
+        )
+        .await?;
+        drop(db);
 
         let tournament_stats = overall.summary();
         let prelim_stats: Vec<_> = prelim

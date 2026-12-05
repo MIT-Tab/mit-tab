@@ -1,14 +1,14 @@
-use std::{collections::BTreeMap, fmt::Write, io, sync::LazyLock};
+use std::{collections::BTreeMap, fmt::Write, future::poll_fn, io, sync::LazyLock};
 
 use axum::{
     http::StatusCode,
     response::{Html, Response},
 };
 use chrono::{NaiveDateTime, Timelike};
-use minijinja::{Environment, UndefinedBehavior, Value, context};
+use minijinja::{Environment, UndefinedBehavior, Value, context, value::ValueKind};
 use serde::Serialize;
 use serde_json::ser::Formatter;
-use sqlx::MySqlConnection;
+use sqlx::{Either, FromRow, MySqlConnection};
 
 use crate::{
     auth::legacy_session::Actor,
@@ -118,15 +118,33 @@ pub fn environment() -> Environment<'static> {
             return Ok(());
         }
         if value.is_safe() {
-            write!(out, "{value}")?;
-        } else {
-            out.write_str(&escape(&value.to_string()))?;
+            if let Some(text) = value.as_str() {
+                out.write_str(text)?;
+            } else {
+                write!(out, "{value}")?;
+            }
+            return Ok(());
         }
-        Ok(())
+        if let Some(text) = value.as_str() {
+            write_escaped_to_minijinja(out, text)
+        } else if value.is_integer()
+            && let Some(integer) = value.as_i64()
+        {
+            write!(out, "{integer}")?;
+            Ok(())
+        } else if value.kind() == ValueKind::Bool {
+            out.write_str(if value.is_true() { "true" } else { "false" })?;
+            Ok(())
+        } else {
+            let rendered = value.to_string();
+            write_escaped_to_minijinja(out, &rendered)
+        }
     });
     env.add_filter("escape", |value: Value| {
         if value.is_safe() {
             value
+        } else if let Some(text) = value.as_str() {
+            Value::from_safe_string(escape(text))
         } else {
             Value::from_safe_string(escape(&value.to_string()))
         }
@@ -134,6 +152,8 @@ pub fn environment() -> Environment<'static> {
     env.add_filter("linebreaksbr", |value: Value| {
         let text = if value.is_safe() {
             value.to_string()
+        } else if let Some(raw) = value.as_str() {
+            escape(raw)
         } else {
             escape(&value.to_string())
         };
@@ -154,19 +174,7 @@ static TEMPLATE_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
     env.add_filter("django_default", |value: Value, fallback: Value| {
         if value.is_true() { value } else { fallback }
     });
-    env.add_filter("django_floatformat", |value: Value, places: i64| {
-        use bigdecimal::{BigDecimal, RoundingMode};
-
-        // Django rounds the shortest decimal representation, not the binary fraction.
-        value.to_string().parse::<BigDecimal>().map_or_else(
-            |_| String::new(),
-            |decimal| {
-                decimal
-                    .with_scale_round(places, RoundingMode::HalfUp)
-                    .to_plain_string()
-            },
-        )
-    });
+    env.add_filter("django_floatformat", django_floatformat);
     env.add_filter("django_pluralize", |value: i64, suffix: Option<String>| {
         if value == 1 {
             String::new()
@@ -740,13 +748,182 @@ static TEMPLATE_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
     env
 });
 
+fn write_escaped_to_minijinja(
+    out: &mut minijinja::Output,
+    value: &str,
+) -> Result<(), minijinja::Error> {
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => continue,
+        };
+        if start < index {
+            out.write_str(&value[start..index])?;
+        }
+        out.write_str(entity)?;
+        start = index + 1;
+    }
+    if start < value.len() {
+        out.write_str(&value[start..])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_escaped_html(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => continue,
+        };
+        if start < index {
+            out.push_str(&value[start..index]);
+        }
+        out.push_str(entity);
+        start = index + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
+    }
+}
+
 pub(crate) fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len() + 8);
+    write_escaped_html(&mut out, value);
+    out
+}
+
+fn format_decimal_half_up(raw: &str, places: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['e', 'E']) {
+        return None;
+    }
+    let (negative, rest) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    let (whole_str, frac_str) = match rest.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (rest, ""),
+    };
+    if whole_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    if !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // Keep digits in a small Vec<u8> for arbitrary length without BigDecimal overhead.
+    let mut digits = Vec::with_capacity(whole_str.len() + places + 1);
+    for &b in whole_str.as_bytes() {
+        digits.push(b - b'0');
+    }
+    if digits.is_empty() {
+        digits.push(0);
+    }
+    let frac_bytes = frac_str.as_bytes();
+    for i in 0..places {
+        digits.push(frac_bytes.get(i).map_or(0, |&b| b - b'0'));
+    }
+    let round_up = frac_bytes.get(places).is_some_and(|&b| b >= b'5');
+    if round_up {
+        let mut carry = 1u8;
+        for d in digits.iter_mut().rev() {
+            let sum = *d + carry;
+            if sum >= 10 {
+                *d = sum - 10;
+                carry = 1;
+            } else {
+                *d = sum;
+                carry = 0;
+                break;
+            }
+        }
+        if carry > 0 {
+            digits.insert(0, carry);
+        }
+    }
+    // Strip leading zeros on whole part, keeping at least one digit.
+    let whole_len = digits.len() - places;
+    let first_nonzero = digits[..whole_len]
+        .iter()
+        .position(|&d| d != 0)
+        .unwrap_or(whole_len - 1);
+    let all_zero = digits[first_nonzero..].iter().all(|&d| d == 0);
+    let mut out = String::with_capacity(digits.len() - first_nonzero + 3);
+    if negative && !all_zero {
+        out.push('-');
+    }
+    for &d in &digits[first_nonzero..whole_len] {
+        out.push((b'0' + d) as char);
+    }
+    if places > 0 {
+        out.push('.');
+        for &d in &digits[whole_len..] {
+            out.push((b'0' + d) as char);
+        }
+    }
+    Some(out)
+}
+
+fn django_floatformat(value: Value, places: i64) -> String {
+    if (0..=18).contains(&places) {
+        if let Some(raw) = value.as_str() {
+            if let Some(formatted) = format_decimal_half_up(raw, places as usize) {
+                return formatted;
+            }
+        } else if value.is_integer()
+            && let Some(integer) = value.as_i64()
+        {
+            if places == 0 {
+                return integer.to_string();
+            }
+            let mut out = integer.to_string();
+            out.push('.');
+            for _ in 0..places {
+                out.push('0');
+            }
+            return out;
+        } else if let Ok(number) = f64::try_from(value.clone())
+            && number.is_finite()
+        {
+            let raw = number.to_string();
+            if let Some(formatted) = format_decimal_half_up(&raw, places as usize) {
+                return formatted;
+            }
+        }
+    }
+    use bigdecimal::{BigDecimal, RoundingMode};
+    // Fallback for negative scales, scientific notation, or unusual inputs.
+    value.to_string().parse::<BigDecimal>().map_or_else(
+        |_| String::new(),
+        |decimal| {
+            decimal
+                .with_scale_round(places, RoundingMode::HalfUp)
+                .to_plain_string()
+        },
+    )
 }
 
 fn tag_words(tag: &str) -> Vec<&str> {
@@ -1086,6 +1263,17 @@ fn translate(name: &str, source: &str) -> String {
             "event.changes.fields|join(\", \")",
         ),
         "tab/all_tab_cards.html" => translated.replace("loop.index|divisibleby:2", "loop.index % 2 == 0"),
+        "public/tab_cards.html" => translated.replace(
+            "{% for card in cards %}",
+            "{% if cards_html is defined %}{{ cards_html|safe }}{% else %}{% for card in cards %}",
+        ).replace(
+            "{% endfor %}",
+            "{% endfor %}{% endif %}",
+        ),
+        "pairing/pairing_control.html" => translated.replace(
+            "{% for pairing in round_info %}\n      <div class=\"col-xl-6\">\n      {% include \"pairing/_pairing_card.html\" %}\n      </div>\n      {% endfor %}",
+            "{% if pairing_cards_html is defined %}{{ pairing_cards_html|safe }}{% else %}{% for pairing in round_info %}\n      <div class=\"col-xl-6\">\n      {% include \"pairing/_pairing_card.html\" %}\n      </div>\n      {% endfor %}{% endif %}",
+        ),
         "tab/tab_card.html" => {
             let mut translated = translated.replace("|slice:\":1\"", "");
             for index in 0..7 {
@@ -1375,37 +1563,33 @@ struct PublicPage {
     url: &'static str,
 }
 
-pub async fn shell(
+pub(crate) const SHELL_QUERY: &str = "
+    SELECT `key`, value, value_string FROM tab_tabsettings
+    WHERE `key` IN (
+        'theme_color','pairing_released','judges_public','teams_public',
+        'motions_enabled','var_teams_visible','nov_teams_visible',
+        'publish_tab_cards_with_first_outround'
+    ) ORDER BY id;
+    SELECT EXISTS(SELECT 1 FROM tab_round),
+      COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 0), -1),
+      COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 1), -1),
+      EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug = 'team' AND display_type = 'ranking' AND is_enabled = TRUE),
+      EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug IN ('varsity','novice') AND display_type = 'ranking' AND is_enabled = TRUE),
+      EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE display_type = 'ballot' AND is_enabled = TRUE);
+";
+
+pub(crate) type ShellFlags = (bool, i32, i32, bool, bool, bool);
+
+pub(crate) async fn shell_from_parts(
     db: &mut MySqlConnection,
     actor: Actor,
     path: &str,
+    settings: &Settings,
+    flags: ShellFlags,
 ) -> Result<Value, sqlx::Error> {
-    let settings = Settings::load(
-        db,
-        &[
-            "theme_color",
-            "pairing_released",
-            "judges_public",
-            "teams_public",
-            "motions_enabled",
-            "var_teams_visible",
-            "nov_teams_visible",
-            "publish_tab_cards_with_first_outround",
-        ],
-    )
-    .await?;
-    let (prelims, varsity, novice, teams, speakers, ballots) = sqlx::query_as::<_, (bool, bool, bool, bool, bool, bool)>(
-        "SELECT EXISTS(SELECT 1 FROM tab_round),
-          EXISTS(SELECT 1 FROM tab_outround WHERE type_of_round = 0 AND num_teams >= ?),
-          EXISTS(SELECT 1 FROM tab_outround WHERE type_of_round = 1 AND num_teams >= ?),
-          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug = 'team' AND display_type = 'ranking' AND is_enabled = TRUE),
-          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug IN ('varsity','novice') AND display_type = 'ranking' AND is_enabled = TRUE),
-          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE display_type = 'ballot' AND is_enabled = TRUE)",
-    )
-    .bind(settings.integer("var_teams_visible", 256))
-    .bind(settings.integer("nov_teams_visible", 256))
-    .fetch_one(&mut *db)
-    .await?;
+    let (prelims, max_var, max_nov, teams, speakers, ballots) = flags;
+    let varsity = max_var >= 0 && max_var >= settings.integer("var_teams_visible", 256);
+    let novice = max_nov >= 0 && max_nov >= settings.integer("nov_teams_visible", 256);
     let motions = settings.flag("motions_enabled", false);
     let pages: Vec<_> = [
         (prelims, "Released Pairings", "/public/pairings/"),
@@ -1479,6 +1663,39 @@ pub async fn shell(
     })
 }
 
+pub async fn shell(
+    db: &mut MySqlConnection,
+    actor: Actor,
+    path: &str,
+) -> Result<Value, sqlx::Error> {
+    let mut setting_rows = Vec::with_capacity(8);
+    let mut flags: Option<ShellFlags> = None;
+    {
+        let mut stream = sqlx::raw_sql(SHELL_QUERY).fetch_many(&mut *db);
+        let mut set = 0usize;
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let Either::Right(row) = item? else {
+                set += 1;
+                continue;
+            };
+            match set {
+                0 => setting_rows.push(FromRow::from_row(&row)?),
+                1 => flags = Some(FromRow::from_row(&row)?),
+                _ => {}
+            }
+        }
+    }
+    let settings = Settings::from_rows(setting_rows);
+    shell_from_parts(
+        db,
+        actor,
+        path,
+        &settings,
+        flags.unwrap_or((false, -1, -1, false, false, false)),
+    )
+    .await
+}
+
 pub async fn forbidden(
     db: &mut MySqlConnection,
     actor: Actor,
@@ -1493,8 +1710,32 @@ pub async fn forbidden(
     ))
 }
 
+fn render_capacity_hint(template: &str) -> usize {
+    match template {
+        "pairing/pairing_control.html" => 400 * 1024,
+        "public/tab_cards.html" | "tab/all_tab_cards.html" => 280 * 1024,
+        "tab/rank_debaters_component.html" => 180 * 1024,
+        "public/pairing_display.html"
+        | "public/public_team_results.html"
+        | "public/public_speaker_results.html"
+        | "tab/rank_teams_component.html"
+        | "common/list_data.html" => 80 * 1024,
+        _ => 16 * 1024,
+    }
+}
+
+pub fn warm_templates() {
+    let _ = &*URLS;
+    let _ = &*TEMPLATE_ENV;
+}
+
 pub fn render_fragment(template: &str, page: Value) -> Result<String, minijinja::Error> {
-    TEMPLATE_ENV.get_template(template)?.render(page)
+    let mut output = Vec::with_capacity(render_capacity_hint(template));
+    TEMPLATE_ENV
+        .get_template(template)?
+        .render_captured_to(page, &mut output)?;
+    Ok(String::from_utf8(output)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 pub fn render(template: &str, shell: Value, page: Value, status: StatusCode) -> Response {

@@ -77,8 +77,14 @@ pub async fn assign(
         ),
         Assignment::Rooms => ("staff elimination room assignment", 5, "Before Room Assign"),
     };
-    app.backups
-        .save_named(&format!("{name} Round {label}"), kind, &label)
+    let backup = app
+        .backups
+        .start_named(
+            &mut db,
+            format!("{name} Round {label}"),
+            kind,
+            label.clone(),
+        )
         .await
         .map_err(Error::Invalid)?;
     match assignment {
@@ -87,7 +93,9 @@ pub async fn assign(
     }
     let after = board_snapshot::capture(&mut db, Pairings::Outround).await?;
     board_snapshot::audit_pairings(&mut db, &before, &after, user, event).await?;
+    let published = backup.finish().await.map_err(Error::Invalid)?;
     db.commit().await?;
+    published.keep();
     Ok(())
 }
 

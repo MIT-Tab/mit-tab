@@ -53,7 +53,7 @@ pub async fn restore(
         .integer("cur_round", 1)
         .to_string();
     app.backups
-        .create("Before Restoring Backup", 8, &round, true)
+        .create_on(&mut transaction, "Before Restoring Backup", 8, &round, true)
         .await?;
     apply(&mut transaction, dump).await?;
     transaction.commit().await?;

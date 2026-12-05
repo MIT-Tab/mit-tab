@@ -4,7 +4,7 @@ use axum::http::HeaderMap;
 use mittab_tabulation::outrounds::{self, Seed, SeedBasis};
 use serde::Serialize;
 use serde_json::json;
-use sqlx::MySqlConnection;
+use sqlx::{MySql, MySqlConnection, QueryBuilder};
 
 use crate::{
     App,
@@ -223,12 +223,13 @@ pub async fn break_tournament(
             "The elimination rounds changed. Reload this page before breaking teams."
         }));
     }
-    publication::refresh_placements(&mut db, &settings).await?;
     let round = settings.integer("cur_round", 1).to_string();
-    app.backups
-        .save_named(&format!("Before the Break Round {round}"), 6, &round)
+    let backup = app
+        .backups
+        .start_named(&mut db, format!("Before the Break Round {round}"), 6, round)
         .await
         .map_err(Error::Invalid)?;
+    publication::refresh_placements(&mut db, &settings).await?;
     let existing: Vec<_> = before.keys().copied().collect();
     entity_store::delete_outrounds(&mut db, &existing).await?;
     sqlx::query("DELETE FROM tab_outroundchallenge")
@@ -250,7 +251,9 @@ pub async fn break_tournament(
     }
     let after = board_snapshot::capture(&mut db, Pairings::Outround).await?;
     board_snapshot::audit_pairings(&mut db, &before, &after, user, "staff break").await?;
+    let published = backup.finish().await.map_err(Error::Invalid)?;
     db.commit().await?;
+    published.keep();
     Ok(())
 }
 
@@ -656,18 +659,21 @@ pub async fn pair_next(
         })
         .map(|(&id, _)| id)
         .collect();
-    publication::refresh_division(&mut db, &settings, prior.division).await?;
     let name = format!("Round-of-{}-{}", prior.size, prior.division_name());
-    app.backups
-        .save_named(&format!("Before Pairing Round {name}"), 4, &name)
+    let backup = app
+        .backups
+        .start_named(&mut db, format!("Before Pairing Round {name}"), 4, name)
         .await
         .map_err(Error::Invalid)?;
+    publication::refresh_division(&mut db, &settings, prior.division).await?;
     entity_store::delete_outrounds(&mut db, &remove).await?;
     create_stage(&mut db, user, &settings, state).await?;
     let after = board_snapshot::capture(&mut db, Pairings::Outround).await?;
     board_snapshot::audit_pairings(&mut db, &before, &after, user, "staff elimination pairing")
         .await?;
+    let published = backup.finish().await.map_err(Error::Invalid)?;
     db.commit().await?;
+    published.keep();
     app.public_cache.evict_outround_publication(prior.division);
     Ok(target)
 }
@@ -729,12 +735,26 @@ async fn create_stage(
             "Check in enough rooms for this elimination stage.",
         ));
     }
-    for (first, second) in pairs {
-        let (government, opposition, locked) =
-            board_outrounds::sides(db, first, second, settings.flag("sidelock", false)).await?;
-        sqlx::query("INSERT INTO tab_outround (num_teams, type_of_round, gov_team_id, opp_team_id, victor, sidelock, choice)
-                     VALUES (?, ?, ?, ?, 0, ?, 0)")
-            .bind(stage.size).bind(stage.division).bind(government).bind(opposition).bind(locked).execute(&mut *db).await?;
+    let assigned =
+        board_outrounds::sides_many(db, &pairs, settings.flag("sidelock", false)).await?;
+    if !assigned.is_empty() {
+        let mut insert = QueryBuilder::<MySql>::new(
+            "INSERT INTO tab_outround (num_teams, type_of_round, gov_team_id, opp_team_id, victor, sidelock, choice) ",
+        );
+        insert.push_values(
+            &assigned,
+            |mut values, &(government, opposition, locked)| {
+                values
+                    .push_bind(stage.size)
+                    .push_bind(stage.division)
+                    .push_bind(government)
+                    .push_bind(opposition)
+                    .push_bind(0_i32)
+                    .push_bind(locked)
+                    .push_bind(0_i32);
+            },
+        );
+        insert.build().execute(&mut *db).await?;
     }
     settings::put(
         db,

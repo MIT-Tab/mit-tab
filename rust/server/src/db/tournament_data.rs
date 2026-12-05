@@ -5,9 +5,11 @@ use mittab_tabulation::{
     pairing::{PairingTeam, SideHistory},
     prelim::{Entrant, PairingPlan, Policy, plan_prelim},
     rankings::{Score, Stat},
-    standings::{Speaker, Standing, Team, team_standings},
+    standings::{Speaker, Standing, Team, speaker_standings, team_standings},
 };
 use sqlx::{Either, FromRow, MySqlConnection, Row};
+
+pub type TeamAndSpeakerScores = (HashMap<TeamId, Score>, HashMap<i32, Score>);
 
 pub struct TournamentData {
     pub teams: Vec<TeamRow>,
@@ -489,5 +491,75 @@ impl TournamentData {
             .into_iter()
             .map(|row| (row.id, row.score))
             .collect())
+    }
+
+    pub fn team_and_speaker_scores(
+        &self,
+        policy: ScoringPolicy,
+        single_adjusted_speakers: bool,
+    ) -> Result<TeamAndSpeakerScores, &'static str> {
+        let attendance: HashMap<_, _> = self
+            .teams
+            .iter()
+            .map(|team| {
+                (
+                    team.id,
+                    TeamAttendance {
+                        id: team.id,
+                        byes: self.byes.get(&team.id).map_or(&[], Vec::as_slice),
+                        no_shows: self.no_shows.get(&team.id).map_or(&[], Vec::as_slice),
+                    },
+                )
+            })
+            .collect();
+        let ballots: Vec<Vec<_>> = self
+            .speakers
+            .iter()
+            .map(|speaker| self.speaker_ballots(speaker.id))
+            .collect();
+        let speakers: Vec<_> = self
+            .speakers
+            .iter()
+            .zip(&ballots)
+            .map(|(speaker, ballots)| Speaker {
+                id: i64::from(speaker.id),
+                team: speaker.team.and_then(|team| attendance.get(&team)),
+                ballots,
+                coin_flip: speaker.coin,
+            })
+            .collect();
+        let members: Vec<Vec<_>> = self
+            .teams
+            .iter()
+            .map(|team| {
+                self.memberships
+                    .get(&team.id)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .map(|&index| &speakers[index])
+                    .collect()
+            })
+            .collect();
+        let teams: Vec<_> = self
+            .teams
+            .iter()
+            .zip(&members)
+            .map(|(team, speakers)| Team {
+                attendance: &attendance[&team.id],
+                speakers,
+                coin_flip: team.coin,
+            })
+            .collect();
+        let team_map = team_standings(&teams, &self.rounds, policy, RoundFilter::default())
+            .map_err(|_| "Could not calculate tournament standings.")?
+            .into_iter()
+            .map(|row| (row.id, row.score))
+            .collect();
+        let speaker_map = speaker_standings(&speakers, policy, single_adjusted_speakers)
+            .map_err(|_| "Could not calculate speaker standings.")?
+            .into_iter()
+            .map(|row| (row.id as i32, row.score))
+            .collect();
+        Ok((team_map, speaker_map))
     }
 }

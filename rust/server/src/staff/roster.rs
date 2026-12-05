@@ -128,9 +128,94 @@ async fn listing(
     actor: Actor,
     headers: &HeaderMap,
 ) -> Result<Response, sqlx::Error> {
-    let mut db = app.db.begin().await?;
+    let mut db = app.db.acquire().await?;
     let item_type = kind.model();
     let path = format!("/view_{item_type}s/");
+    if matches!(kind, Kind::Team) {
+        let batch_sql = format!(
+            "{}
+             SELECT g.id, g.name, m.team_id FROM tab_rankinggroup g
+             JOIN tab_rankinggroup_teams m ON m.rankinggroup_id = g.id ORDER BY g.name, g.id;
+             SELECT id, name, checked_in FROM tab_team ORDER BY id;",
+            legacy_html::SHELL_QUERY
+        );
+        let mut setting_rows = Vec::with_capacity(8);
+        let mut shell_flags: Option<legacy_html::ShellFlags> = None;
+        let mut groups: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        let mut team_rows: Vec<(i32, String, bool)> = Vec::with_capacity(200);
+        {
+            use sqlx::{AssertSqlSafe, Either, FromRow};
+            let mut stream = sqlx::raw_sql(AssertSqlSafe(batch_sql)).fetch_many(&mut *db);
+            let mut set = 0usize;
+            while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let Either::Right(row) = item? else {
+                    set += 1;
+                    continue;
+                };
+                match set {
+                    0 => setting_rows.push(FromRow::from_row(&row)?),
+                    1 => shell_flags = Some(FromRow::from_row(&row)?),
+                    2 => {
+                        let (_gid, gname, team_id): (i32, String, i32) = FromRow::from_row(&row)?;
+                        groups.entry(team_id).or_default().push(gname);
+                    }
+                    3 => team_rows.push(FromRow::from_row(&row)?),
+                    _ => {}
+                }
+            }
+        }
+        let settings = Settings::from_rows(setting_rows);
+        let shell = legacy_html::shell_from_parts(
+            &mut db,
+            actor,
+            &path,
+            &settings,
+            shell_flags.unwrap_or((false, -1, -1, false, false, false)),
+        )
+        .await?;
+        drop(db);
+        let checkins = shell
+            .get_attr("can_checkins")
+            .is_ok_and(|value| value.is_true());
+        let mut filters = Vec::new();
+        let mut symbol_text = Vec::new();
+        if checkins {
+            filters.push(vec![(1, "Team Checked In"), (2, "Team NOT Checked In")]);
+            symbol_text.push(("*", "Team NOT Checked In"));
+        }
+        let item_list: Vec<TemplateValue> = team_rows
+            .into_iter()
+            .map(|(id, name, checked_in)| {
+                let (flag, symbol) = match (checkins, checked_in) {
+                    (true, true) => (1, ""),
+                    (true, false) => (2, "*"),
+                    (false, _) => (0, ""),
+                };
+                TemplateValue::from_serialize((
+                    id,
+                    name,
+                    flag,
+                    symbol,
+                    groups.remove(&id).unwrap_or_default(),
+                ))
+            })
+            .collect();
+        return Ok(staff_roster_notice::render(
+            app,
+            headers,
+            &path,
+            "common/list_data.html",
+            shell,
+            context! {
+                item_type,
+                title => format!("Viewing All {}s", kind.singular()),
+                item_list,
+                symbol_text,
+                filters,
+            },
+            StatusCode::OK,
+        ));
+    }
     let shell = legacy_html::shell(&mut db, actor, &path).await?;
     let checkins = shell
         .get_attr("can_checkins")
@@ -181,34 +266,7 @@ async fn listing(
                 })
                 .collect()
         }
-        Kind::Team => {
-            if checkins {
-                filters.push(vec![(1, "Team Checked In"), (2, "Team NOT Checked In")]);
-                symbol_text.push(("*", "Team NOT Checked In"));
-            }
-            let mut groups = ranking_badges(&mut db, true).await?;
-            sqlx::query_as::<_, (i32, String, bool)>(
-                "SELECT id, name, checked_in FROM tab_team ORDER BY id",
-            )
-            .fetch_all(&mut *db)
-            .await?
-            .into_iter()
-            .map(|(id, name, checked_in)| {
-                let (flag, symbol) = match (checkins, checked_in) {
-                    (true, true) => (1, ""),
-                    (true, false) => (2, "*"),
-                    (false, _) => (0, ""),
-                };
-                TemplateValue::from_serialize((
-                    id,
-                    name,
-                    flag,
-                    symbol,
-                    groups.remove(&id).unwrap_or_default(),
-                ))
-            })
-            .collect()
-        }
+        Kind::Team => unreachable!(),
         Kind::Judge => {
             if checkins {
                 filters.push(vec![
@@ -226,7 +284,7 @@ async fn listing(
             judge_list(&mut db, checkins).await?
         }
     };
-    db.commit().await?;
+    drop(db);
     Ok(staff_roster_notice::render(
         app,
         headers,
