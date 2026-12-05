@@ -13,8 +13,7 @@ use unicode_normalization::{UnicodeNormalization, char::canonical_combining_clas
 use crate::{
     App, access,
     admin_model_forms::AdminFormProof,
-    html::{self, Navigation},
-    legacy_html,
+    administration, legacy_html,
     legacy_session::{Actor, cookie},
     login, private,
     public_cache::{self, Page},
@@ -249,10 +248,14 @@ async fn reviewed_motion(
     id: i32,
     revision: &str,
 ) -> Result<Motion, Box<Response>> {
-    let motion = one(db, id, true)
+    let Some(motion) = one(db, id, true)
         .await
         .map_err(|_| Box::new(unavailable()))?
-        .ok_or_else(|| Box::new(not_found(actor)))?;
+    else {
+        return Err(Box::new(
+            administration::not_found_page(app, actor, &format!("/motions/{id}/edit/")).await,
+        ));
+    };
     if !motion
         .proof(headers)
         .is_some_and(|proof| proof.verified(app, revision))
@@ -384,7 +387,10 @@ async fn render_edit(
     } else {
         let motion = match one(&mut *db, id, false).await {
             Ok(Some(motion)) => motion,
-            Ok(None) => return not_found(actor),
+            Ok(None) => {
+                return administration::not_found_page(app, actor, &format!("/motions/{id}/edit/"))
+                    .await;
+            }
             Err(_) => return unavailable(),
         };
         let form = MotionForm {
@@ -679,16 +685,6 @@ pub async fn forbidden(
         );
     }
     response
-}
-
-fn not_found(actor: Actor) -> Response {
-    html::render(
-        "error.html",
-        context! {
-            nav => Navigation::new(actor, false), title => "Page Not Found", heading => "Page Not Found",
-        },
-        StatusCode::NOT_FOUND,
-    )
 }
 
 fn validate(form: &MotionForm) -> Result<RoundKey, Notice> {

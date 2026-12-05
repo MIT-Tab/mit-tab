@@ -20,34 +20,10 @@ static ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
             include_str!("../templates/tournament_maintenance.html"),
         ),
         (
-            "administration.html",
-            include_str!("../templates/administration.html"),
-        ),
-        (
             "diagnostics.html",
             include_str!("../templates/diagnostics.html"),
         ),
         ("base.html", include_str!("../templates/base.html")),
-        (
-            "public_table.html",
-            include_str!("../templates/public_table.html"),
-        ),
-        (
-            "public_footer.html",
-            include_str!("../templates/public_footer.html"),
-        ),
-        (
-            "motion_fields.html",
-            include_str!("../templates/motion_fields.html"),
-        ),
-        (
-            "board_history.html",
-            include_str!("../templates/board_history.html"),
-        ),
-        (
-            "board_pairing.html",
-            include_str!("../templates/board_pairing.html"),
-        ),
         (
             "staff_roster_delete.html",
             include_str!("../templates/staff_roster_delete.html"),

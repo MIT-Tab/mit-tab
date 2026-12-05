@@ -11,12 +11,8 @@ use minijinja::{Value, context};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    App, access, legacy_html,
-    legacy_html::escape,
-    legacy_session::Actor,
-    login, private,
-    registration_form::Fields,
-    roster_log, staff_roster_notice, unavailable,
+    App, access, legacy_html, legacy_html::escape, legacy_session::Actor, login, private,
+    registration_form::Fields, roster_log, staff_roster_notice, unavailable,
 };
 
 const LIST: &str = "/setup/public-change-log/";
@@ -160,7 +156,8 @@ fn edit_fields(
     } else {
         r#"class="form-control""#
     };
-    let mut list_input = format!(r#"<select name="list_kind" {list_attrs} required id="id_list_kind">"#);
+    let mut list_input =
+        format!(r#"<select name="list_kind" {list_attrs} required id="id_list_kind">"#);
     for (value, label) in [("", "---------"), ("teams", "Teams"), ("judges", "Judges")] {
         let selected = if kind == value { " selected" } else { "" };
         list_input.push_str(&format!(
