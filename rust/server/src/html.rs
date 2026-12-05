@@ -20,14 +20,6 @@ static ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
             include_str!("../templates/roster_log_admin.html"),
         ),
         (
-            "ranking_tables.html",
-            include_str!("../templates/ranking_tables.html"),
-        ),
-        (
-            "forum_preview.html",
-            include_str!("../templates/forum_preview.html"),
-        ),
-        (
             "tournament_maintenance.html",
             include_str!("../templates/tournament_maintenance.html"),
         ),
@@ -59,10 +51,6 @@ static ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
         (
             "board_pairing.html",
             include_str!("../templates/board_pairing.html"),
-        ),
-        (
-            "ranking_control.html",
-            include_str!("../templates/ranking_control.html"),
         ),
         (
             "staff_invite.html",

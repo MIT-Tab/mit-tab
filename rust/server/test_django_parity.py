@@ -3241,7 +3241,7 @@ def test_native_batch_checkin_and_history_restore_keep_durable_cells_and_role_bo
 
 
 @pytest.mark.django_db(transaction=True)
-def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_anonymous():
+def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_anonymous(html_assets):
     from mittab.apps.tab.models import PublicDisplaySetting
     from mittab.apps.tab.public_rankings import get_ranking_settings
 
@@ -3280,14 +3280,22 @@ def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_a
     ballots = "/public/ballots/"
     paths = (standings, speakers_page, ballots)
 
-    with rust_server() as port:
+    with rust_server(overrides=html_assets) as port:
         for path in paths:
             status, headers, _ = request(port, path)
             assert status == 302 and headers["Location"] == "/public/access-error/"
             assert headers["Cache-Control"] == "private, no-store"
         status, headers, page = request(port, control, cookie=tab)
-        assert status == 200 and b"Publish Round 1 ballots" in page
+        assert status == 200 and b"Public Rankings Control Panel" in page and b"Round 1" in page
         csrf = load_cookies(headers)["csrftoken"].value
+        tab_client = Client()
+        tab_client.cookies["sessionid"] = tab
+        tab_client.cookies["csrftoken"] = csrf
+        mask = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1)[:32].decode()
+        with patch("django.middleware.csrf._get_new_csrf_string", return_value=mask):
+            django_control = tab_client.get(control)
+        assert django_control.status_code == 200
+        assert_html_bytes(page, django_control.content)
 
         def post(data, session=tab):
             return request(port, control, method="POST", form={"csrfmiddlewaretoken": csrf, **data},
@@ -8670,9 +8678,15 @@ def test_native_staff_rankings_and_report_match_reference():
         assert status == 200, preview
         for value in (b"Rank Judge 0", b"2 teams", b"2 novices", b"Novice Speaker Awards", b"Varsity Breaking Teams"):
             assert value in preview
+        staff_client = Client()
+        staff_client.cookies["sessionid"] = staff
+        assert_html_bytes(preview, staff_client.get("/forum_post").content)
         status, headers, board_preview = request(port, "/forum_post", cookie=board)
         assert status == 200 and headers["Cache-Control"] == "private, no-store"
         assert b"Varsity Breaking Teams" in board_preview and b"Rank Judge 0" in board_preview
+        board_client = Client()
+        board_client.cookies["sessionid"] = board
+        assert_html_bytes(board_preview, board_client.get("/forum_post").content)
         assert request(port, "/forum_post", method="HEAD", cookie=board)[0] == 200
         assert request(port, "/forum_post", method="POST", cookie=board)[1]["Location"] == "/403/"
         Scratch.objects.create(team=teams[0], judge=judges[1], scratch_type=Scratch.TAB_SCRATCH)

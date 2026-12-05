@@ -696,6 +696,18 @@ static TEMPLATE_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
             "tab/_custom_staff_role_form.html",
             include_str!("../../../mittab/templates/tab/_custom_staff_role_form.html"),
         ),
+        (
+            "tab/forum_post.html",
+            include_str!("../../../mittab/templates/tab/forum_post.html"),
+        ),
+        (
+            "rankings/public_rankings_control.html",
+            include_str!("../../../mittab/templates/rankings/public_rankings_control.html"),
+        ),
+        (
+            "rankings/_toggle_switch.html",
+            include_str!("../../../mittab/templates/rankings/_toggle_switch.html"),
+        ),
     ] {
         env.add_template_owned(name, translate(name, template))
             .expect("valid legacy template");
@@ -1080,6 +1092,33 @@ fn translate(name: &str, source: &str) -> String {
             .replace("team.3", "team[3]")
             .replace("team.4", "team[4]"),
         "tab/_rank_debaters_table.html" => translated.replace("debaters.0.", "debaters[0]."),
+        "tab/forum_post.html" => translated.replace("dinos|length", "dinos|django_length"),
+        "rankings/public_rankings_control.html" => translated
+            .replace("|stringformat:\"s\"", "")
+            .replace("ranking.slug|add:\"_public\"", "(ranking.slug ~ \"_public\")")
+            .replace(
+                "ranking.slug|add:\"_include_speaks\"",
+                "(ranking.slug ~ \"_include_speaks\")",
+            )
+            .replace(
+                "\"round_\"|add:round_num|add:\"_visible\"",
+                "(\"round_\" ~ round_num ~ \"_visible\")",
+            )
+            .replace(
+                "\"round_\"|add:round_num|add:\"_include_speaks\"",
+                "(\"round_\" ~ round_num ~ \"_include_speaks\")",
+            )
+            .replace(
+                "\"round_\"|add:round_num|add:\"_include_ranks\"",
+                "(\"round_\" ~ round_num ~ \"_include_ranks\")",
+            )
+            .replace(
+                "|yesno:\"Enabled,Disabled\"",
+                "|django_yesno(\"Enabled,Disabled\")",
+            ),
+        "rankings/_toggle_switch.html" => {
+            translated.replace("switch_id|default:name", "switch_id|django_default(name)")
+        }
         "ballots/previous_ballots.html" => translated
             .replace("row.round.round_number", "row.number")
             .replace("row.round.gov_team.display", "row.government")

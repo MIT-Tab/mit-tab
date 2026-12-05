@@ -16,15 +16,14 @@ use serde::Serialize;
 use sqlx::MySqlConnection;
 
 use crate::{
-    App, access,
-    html::{self, Navigation},
-    legacy_html,
+    App, access, legacy_html,
     legacy_session::Actor,
     login, private,
     public_cache::{self, Page},
     settings::Settings,
     speakers,
     staff_pairing::lock_round,
+    staff_roster_notice,
     tournament_data::TournamentData,
     unavailable,
 };
@@ -32,7 +31,7 @@ use crate::{
 const CONTROL: &str = "/rankings/public-control/";
 const PUBLIC_ERROR: &str = "/public/access-error/";
 const RANKINGS: [(&str, &str, u32); 3] = [
-    ("team", "Team Rankings", 1000),
+    ("team", "Team", 1000),
     ("varsity", "Varsity Speakers", 10),
     ("novice", "Novice Speakers", 10),
 ];
@@ -108,20 +107,63 @@ pub async fn control(
 ) -> Response {
     let result = async {
         let mut db = app.db.begin().await?;
+        let shell = legacy_html::shell(&mut db, actor, CONTROL).await?;
         let settings = Settings::load(&mut db, &["tot_rounds"]).await?;
-        let display = configured(&mut db, settings.integer("tot_rounds", 0)).await?;
+        let tot_rounds = settings.integer("tot_rounds", 0);
+        let display = configured(&mut db, tot_rounds).await?;
         let paired_rounds = sqlx::query_scalar::<_, i32>(
-            "SELECT DISTINCT round_number FROM tab_round WHERE round_number > 0 ORDER BY round_number",
-        ).fetch_all(&mut *db).await?;
+            "SELECT DISTINCT round_number FROM tab_round ORDER BY round_number",
+        )
+        .fetch_all(&mut *db)
+        .await?;
         db.commit().await?;
-        let Ok(csrf) = html::page_csrf(&headers) else { return Ok(unavailable()); };
+        let Ok(csrf) = login::TemplateCsrf::new(&headers) else {
+            return Ok(unavailable());
+        };
         let (rankings, ballots) = display.split_at(RANKINGS.len());
-        let response = html::render("ranking_control.html", context! {
-            title => "Public Rankings Control", rankings, ballots, csrf, paired_rounds,
-            nav => Navigation::new(actor, true),
-        }, StatusCode::OK);
-        Ok::<_, sqlx::Error>(html::form_response(response, &headers, &csrf))
-    }.await;
+        let ranking_settings: Vec<_> = rankings
+            .iter()
+            .map(|row| {
+                context! {
+                    slug => &row.slug,
+                    label => &row.label,
+                    public => row.visible,
+                    include_speaks => row.speaks,
+                    max_visible => row.maximum,
+                    up_to_round => row.round.map(|value| value as i32),
+                }
+            })
+            .collect();
+        let ballot_settings: Vec<_> = ballots
+            .iter()
+            .map(|row| {
+                context! {
+                    round_number => row.round.unwrap_or(0),
+                    visible => row.visible,
+                    include_speaks => row.speaks,
+                    include_ranks => row.ranks,
+                }
+            })
+            .collect();
+        let mut response = staff_roster_notice::render(
+            &app,
+            &headers,
+            CONTROL,
+            "rankings/public_rankings_control.html",
+            shell,
+            context! {
+                csrf_input => csrf.input(),
+                ranking_settings,
+                ballot_settings,
+                tot_rounds,
+                paired_rounds,
+            },
+            StatusCode::OK,
+        );
+        csrf.set_cookie(&mut response, &headers);
+        Ok::<_, sqlx::Error>(response)
+    }
+    .await;
     result.unwrap_or_else(|_| unavailable())
 }
 
@@ -143,9 +185,16 @@ pub async fn update(
             if row.kind == "ranking" {
                 row.visible = !value(&format!("{}_public", row.slug)).is_empty();
                 row.speaks = !value(&format!("{}_include_speaks", row.slug)).is_empty();
-                row.maximum = value(&format!("{}_max_visible", row.slug)).parse::<i64>().ok()
-                    .and_then(|value| u32::try_from(value.max(1)).ok()).unwrap_or(row.maximum.max(1));
-                row.round = Some(value(&format!("{}_up_to_round", row.slug)).parse().unwrap_or(row.round.unwrap_or(0)));
+                row.maximum = value(&format!("{}_max_visible", row.slug))
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|value| u32::try_from(value.max(1)).ok())
+                    .unwrap_or(row.maximum.max(1));
+                row.round = Some(
+                    value(&format!("{}_up_to_round", row.slug))
+                        .parse()
+                        .unwrap_or(row.round.unwrap_or(0)),
+                );
             } else {
                 let number = row.round.unwrap_or(0);
                 row.visible = !value(&format!("round_{number}_visible")).is_empty();
@@ -158,13 +207,27 @@ pub async fn update(
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?) AS incoming
                  ON DUPLICATE KEY UPDATE is_enabled = incoming.is_enabled, include_speaks = incoming.include_speaks,
                      include_ranks = incoming.include_ranks, max_visible = incoming.max_visible, round_number = incoming.round_number",
-            ).bind(&row.slug).bind(&row.label).bind(row.kind)
-                .bind(row.visible).bind(row.speaks).bind(row.ranks).bind(row.maximum).bind(row.round)
-                .execute(&mut *db).await?;
+            )
+            .bind(&row.slug)
+            .bind(&row.label)
+            .bind(row.kind)
+            .bind(row.visible)
+            .bind(row.speaks)
+            .bind(row.ranks)
+            .bind(row.maximum)
+            .bind(row.round)
+            .execute(&mut *db)
+            .await?;
         }
         db.commit().await?;
-        Ok::<_, sqlx::Error>(access::found(CONTROL))
-    }.await;
+        Ok::<_, sqlx::Error>(staff_roster_notice::saved(
+            &app,
+            &headers,
+            CONTROL,
+            "Public rankings settings saved.",
+        ))
+    }
+    .await;
     result.unwrap_or_else(|_| unavailable())
 }
 

@@ -633,7 +633,7 @@ pub async fn forum_results(
     let pairs = board_snapshot::capture(&mut *db, Pairings::Outround).await?;
     let rows = sqlx::query_as::<_, (i32, String, i32, String, String)>(
             "SELECT t.id, t.name, b.seed, CONCAT(s.name, IF(h.id IS NULL, '', CONCAT(' / ', h.name))),
-              COALESCE(GROUP_CONCAT(d.name ORDER BY d.name SEPARATOR ', '), '')
+              COALESCE(CONCAT(MIN(d.name), ', ', MAX(d.name)), '')
              FROM tab_team t JOIN tab_breakingteam b ON b.team_id = t.id
              JOIN tab_school s ON s.id = t.school_id LEFT JOIN tab_school h ON h.id = t.hybrid_school_id
              LEFT JOIN tab_team_debaters members ON members.team_id = t.id LEFT JOIN tab_debater d ON d.id = members.debater_id

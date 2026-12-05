@@ -14,9 +14,7 @@ use sqlx::MySqlConnection;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
-    App,
-    html::{self, Navigation},
-    legacy_html,
+    App, legacy_html,
     legacy_session::Actor,
     public_cache::{self, Page},
     public_rankings::{django_hundredths, policy},
@@ -427,11 +425,15 @@ async fn render_speaker_rankings(
 pub async fn forum(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
     let result = async {
         let mut db = app.db.begin().await?;
+        let shell = legacy_html::shell(&mut db, actor, "/forum_post").await?;
         let settings = Settings::load(&mut db, SETTINGS).await?;
         let teams = teams(&mut db, &settings).await?;
         let speakers = speaker_rows(&mut db, &settings).await?;
-        let dinos = sqlx::query_scalar::<_, String>("SELECT name FROM tab_judge WHERE is_dino = TRUE ORDER BY name, id")
-            .fetch_all(&mut *db).await?;
+        let dinos = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM tab_judge WHERE is_dino = TRUE ORDER BY name, id",
+        )
+        .fetch_all(&mut *db)
+        .await?;
         let (team_count, novice_count) = sqlx::query_as::<_, (i64, i64)>(
             "WITH eligible AS (
                 SELECT team FROM (
@@ -441,21 +443,79 @@ pub async fn forum(State(app): State<App>, Extension(actor): Extension<Actor>) -
              SELECT (SELECT COUNT(*) FROM eligible),
                     (SELECT COUNT(*) FROM eligible e JOIN tab_team_debaters m ON e.team = m.team_id
                      JOIN tab_debater d ON d.id = m.debater_id WHERE d.novice_status = 1)",
-        ).fetch_one(&mut *db).await?;
+        )
+        .fetch_one(&mut *db)
+        .await?;
         let (varsity_results, varsity_champ) = forum_results(&mut db, 0).await?;
         let (novice_results, novice_champ) = forum_results(&mut db, 1).await?;
         db.commit().await?;
         let [varsity_size, novice_size] = break_sizes(&settings);
-        let varsity_teams = &teams[..teams.len().min(varsity_size.max(0) as usize)];
-        let crossover = varsity_teams.iter().filter(|row| row.novice).count();
-        let novice_teams: Vec<_> = teams.iter().filter(|row| row.novice).take(novice_size.max(0) as usize + crossover).collect();
-        let varsity_speakers = &speakers[..speakers.len().min(10)];
-        let novice_speakers: Vec<_> = speakers.iter().filter(|row| row.novice).take(10).collect();
-        Ok::<_, sqlx::Error>(html::render("forum_preview.html", context! {
-            title => "Tournament Results", nav => Navigation::new(actor, settings.flag("motions_enabled", true)),
-            dinos, team_count, novice_count, varsity_results, novice_results, varsity_champ, novice_champ,
-            varsity_teams, novice_teams, varsity_speakers, novice_speakers,
-        }, StatusCode::OK))
-    }.await;
+        let varsity_slice = &teams[..teams.len().min(varsity_size.max(0) as usize)];
+        let crossover = varsity_slice.iter().filter(|row| row.novice).count();
+        let format_team = |row: &TeamRanking| {
+            Value::from_serialize((
+                context! { display_backend => &row.name, debaters_display => &row.members },
+                row.wins,
+                &row.speaks,
+                &row.ranks,
+                row.tiebreaker,
+            ))
+        };
+        let format_speaker = |row: &SpeakerRanking| {
+            Value::from_serialize((
+                context! { name => &row.name },
+                &row.speaks,
+                &row.ranks,
+                context! { name => &row.team },
+                row.tiebreaker,
+            ))
+        };
+        let format_outs = |rows: Vec<(String, Vec<String>)>| -> Vec<Value> {
+            rows.into_iter()
+                .map(|(label, results)| context! { label, results })
+                .collect()
+        };
+        let varsity_teams: Vec<_> = varsity_slice.iter().map(format_team).collect();
+        let novice_teams: Vec<_> = teams
+            .iter()
+            .filter(|row| row.novice)
+            .take(novice_size.max(0) as usize + crossover)
+            .map(format_team)
+            .collect();
+        let varsity_debaters: Vec<_> = speakers
+            .iter()
+            .take(10)
+            .map(format_speaker)
+            .collect();
+        let nov_debaters: Vec<_> = speakers
+            .iter()
+            .filter(|row| row.novice)
+            .take(10)
+            .map(format_speaker)
+            .collect();
+        let varsity_outs = format_outs(varsity_results);
+        let novice_outs = format_outs(novice_results);
+        let varsity_champ = varsity_champ.map(|name| context! { display_backend => name });
+        let novice_champ = novice_champ.map(|name| context! { display_backend => name });
+        Ok::<_, sqlx::Error>(legacy_html::render(
+            "tab/forum_post.html",
+            shell,
+            context! {
+                dinos,
+                nov_debaters,
+                varsity_debaters,
+                team_count,
+                novice_count,
+                varsity_teams,
+                novice_teams,
+                novice_outs,
+                varsity_outs,
+                novice_champ,
+                varsity_champ,
+            },
+            StatusCode::OK,
+        ))
+    }
+    .await;
     result.unwrap_or_else(|_| unavailable())
 }
