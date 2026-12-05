@@ -12309,3 +12309,50 @@ def test_outround_challenge_admin_matches_django_and_tracks_break_generation(htm
         assert OutroundChallenge.objects.filter(type_of_round=0).count() == 1
         assert TabSettings.get("challenge_pick_generation_0", use_cache=False) == current
         assert list(Outround.objects.values()) == original_pairings and Outround.objects.filter(pk=live.id).exists()
+
+
+def _django_non_admin_sample_paths():
+    from django.urls import URLPattern, URLResolver, get_resolver
+
+    def collect(patterns, prefix=""):
+        for entry in patterns:
+            raw = prefix + str(entry.pattern)
+            if isinstance(entry, URLResolver):
+                yield from collect(entry.url_patterns, raw)
+            elif isinstance(entry, URLPattern):
+                yield raw
+
+    def instantiate(raw):
+        sample = raw.replace("^", "").rstrip("$")
+        sample = sample.replace(r"\.", ".")
+        sample = re.sub(r"\(\?P<[^>]+>\\d\+\)", "1", sample)
+        sample = re.sub(r"\(\\d\+\)", "1", sample)
+        sample = re.sub(r"\(gov\|opp\)", "gov", sample)
+        sample = re.sub(r"\(\?P<[^>]+>[^)]+\)", "sample", sample)
+        sample = re.sub(r"\([^)]+\)", "sample", sample)
+        sample = re.sub(r"<int:[^>]+>", "1", sample)
+        sample = re.sub(r"<[^>]+>", "sample", sample)
+        if not sample.startswith("/"):
+            sample = "/" + sample
+        return sample
+
+    paths = sorted({
+        instantiate(raw)
+        for raw in collect(get_resolver().url_patterns)
+        if not raw.lstrip("^").startswith(("admin/", "static/"))
+    })
+    return paths
+
+
+@pytest.mark.django_db(transaction=True)
+def test_all_django_non_admin_urls_have_rust_routes():
+    sample_paths = _django_non_admin_sample_paths()
+    assert len(sample_paths) >= 190
+    with rust_server() as port:
+        missing = []
+        for path in sample_paths:
+            status, _headers, _body = request(port, path, method="OPTIONS")
+            if status == 404:
+                missing.append(path)
+        assert not missing, f"Django URLs missing Rust routes: {missing}"
+

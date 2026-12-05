@@ -148,6 +148,12 @@ async fn main() -> ExitCode {
     }
 }
 
+fn install_tls_provider() -> Result<(), &'static str> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| "The TLS provider was already configured")
+}
+
 async fn run() -> Result<(), &'static str> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "serve".into());
@@ -163,6 +169,7 @@ async fn run() -> Result<(), &'static str> {
             "Usage: mittab-server [serve|migrate|init|simulate-rounds|export-stats|load-test]",
         );
     }
+    install_tls_provider()?;
     let config = Config::from_env()?;
     let db = config.connect().await?;
     if command == "export-stats" {
@@ -635,4 +642,27 @@ fn unavailable() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "Unable to complete this request.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn outbound_tls_prefers_hybrid_key_exchange() {
+        super::install_tls_provider().expect("install outbound TLS provider");
+        let provider =
+            rustls::crypto::CryptoProvider::get_default().expect("outbound TLS provider");
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519)
+        );
+        reqwest::Client::builder()
+            .build()
+            .expect("build HTTPS client");
+    }
 }
