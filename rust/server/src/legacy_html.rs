@@ -1445,14 +1445,15 @@ pub async fn shell(
     .filter(|(enabled, _, _)| *enabled)
     .map(|(_, title, url)| PublicPage { title, url })
     .collect();
+    let board = matches!(actor, Actor::User { board: true, .. });
     let superuser = matches!(
         actor,
         Actor::User {
             superuser: true,
+            board: false,
             ..
         }
     );
-    let board = matches!(actor, Actor::User { board: true, .. });
     let preset = match actor {
         Actor::User {
             id,

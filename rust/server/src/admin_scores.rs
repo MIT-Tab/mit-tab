@@ -634,6 +634,11 @@ async fn log_score(
     message: String,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
+        "INSERT IGNORE INTO django_content_type (app_label, model) VALUES ('tab', 'roundstats')",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
         "INSERT INTO django_admin_log (action_time, object_id, object_repr, action_flag,
             change_message, content_type_id, user_id)
          VALUES (UTC_TIMESTAMP(6), ?, ?, ?, ?,

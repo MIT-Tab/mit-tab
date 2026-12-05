@@ -33,7 +33,7 @@ Restart the server after changing Rust code or compiled templates.
 - `mittab-server migrate`: create missing tables and apply schema checks without
   initializing tournament accounts/settings.
 - `mittab-server init`: prepare the schema and ensure the tournament, settings,
-  and default accounts (`tab`, `entry`) are initialized.
+  and default accounts (`tab`, `entry`, `board`) are initialized.
 - `mittab-server simulate-rounds`: populate simulated round outcomes (non-production).
 - `mittab-server export-stats [args]`: export tournament statistics.
 - `mittab-server load-test [args]`: generate fixture load data (non-production).
@@ -58,7 +58,7 @@ Restart the server after changing Rust code or compiled templates.
 | `BACKUP_STORAGE`, `BACKUP_PREFIX`, `BACKUP_BUCKET`, `BACKUP_S3_ENDPOINT`, `AWS_*` | local `mittab/backups` | Local or S3-compatible backup storage |
 | `AWS_SES_*`, `MITTAB_PUBLIC_URL`, `AWS_MAILMANAGER_ADDRESS_LIST` | unset | Outbound SES email configuration |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (falls back to `MITTAB_SOURCE_REVISION`), `SENTRY_TRACES_SAMPLE_RATE` | unset (`SENTRY_TRACES_SAMPLE_RATE` defaults to `1.0`) | Error, panic, and transaction telemetry (route patterns only; no PII) |
-| `TAB_PASSWORD`, `ENTRY_PASSWORD` | unset | Initial passwords used by `mittab-server init` |
+| `TAB_PASSWORD`, `ENTRY_PASSWORD`, `BOARD_PASSWORD` | unset | Initial passwords used by `mittab-server init` |
 
 ## Containers and deployment
 

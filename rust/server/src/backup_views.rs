@@ -483,7 +483,7 @@ async fn restore(
         )
         .await;
     }
-    match backup_restore::restore(&app, name).await {
+    match backup_restore::restore(&app, actor, &headers, name).await {
         Ok(()) => {
             let mut response = access::found("/public/login/");
             login::set_cookie(
@@ -499,6 +499,7 @@ async fn restore(
         Err(RestoreError::Invalid(message)) => {
             show_detail(&app, actor, &headers, name, true, Some(message)).await
         }
+        Err(RestoreError::Denied) => access::access_denied(),
         Err(RestoreError::Backup(issue)) => backup_error(issue),
         Err(RestoreError::Database) => unavailable(),
     }

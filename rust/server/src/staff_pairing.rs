@@ -670,6 +670,11 @@ pub async fn release(
     let result = async {
         let mut db = app.db.begin().await?;
         lock_round(&mut db).await?;
+        match access::settings_actor(&mut db, &app, actor, &headers).await {
+            Ok(Actor::User { .. }) => {}
+            Err(access::PortalAccessError::Database) => return Err(ChangeError::Storage),
+            _ => return Err(ChangeError::Denied),
+        }
         let settings = Settings::load(&mut db, SETTINGS).await?;
         let round = target(&settings, true)?;
         if form.round != round {

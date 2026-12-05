@@ -119,7 +119,12 @@ async fn confirm(
     html::form_response(response, &headers, &csrf)
 }
 
-async fn reset(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+async fn reset(
+    State(app): State<App>,
+    Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let fields = Fields::parse(&body);
     if !login::valid_csrf(&headers, fields.get("csrfmiddlewaretoken")) {
         return login::csrf_error();
@@ -130,31 +135,49 @@ async fn reset(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respo
             "Confirm the new tournament before continuing.",
         ));
     }
-    match reset_tournament(&app, fields.get("revision")).await {
+    match reset_tournament(&app, actor, &headers, fields.get("revision")).await {
         Ok(true) => access::found("/setup/start-tournament/"),
         Ok(false) => private((
             StatusCode::CONFLICT,
             "This confirmation has expired. Open the confirmation page again.",
         )),
-        Err(stage) => {
+        Err(ResetError::Denied) => access::access_denied(),
+        Err(ResetError::Failed(stage)) => {
             eprintln!("Tournament reset failed: {stage}");
             unavailable()
         }
     }
 }
 
-async fn reset_tournament(app: &App, revision: &str) -> Result<bool, &'static str> {
+enum ResetError {
+    Denied,
+    Failed(&'static str),
+}
+
+async fn reset_tournament(
+    app: &App,
+    actor: Actor,
+    headers: &HeaderMap,
+    revision: &str,
+) -> Result<bool, ResetError> {
     let mut db = app
         .db
         .begin()
         .await
-        .map_err(|_| "Could not open tournament database")?;
+        .map_err(|_| ResetError::Failed("Could not open tournament database"))?;
     let setting = lock_round(&mut db)
         .await
-        .map_err(|_| "Could not lock current round")?;
+        .map_err(|_| ResetError::Failed("Could not lock current round"))?;
+    match access::settings_actor(&mut db, app, actor, headers).await {
+        Ok(Actor::User { .. }) => {}
+        Err(access::PortalAccessError::Database) => {
+            return Err(ResetError::Failed("Could not verify staff access"));
+        }
+        _ => return Err(ResetError::Denied),
+    }
     let settings = Settings::load(&mut db, &["cur_round", REVISION])
         .await
-        .map_err(|_| "Could not read tournament settings")?;
+        .map_err(|_| ResetError::Failed("Could not read tournament settings"))?;
     if settings.string(REVISION, "initial") != revision {
         return Ok(false);
     }
@@ -164,7 +187,8 @@ async fn reset_tournament(app: &App, revision: &str) -> Result<bool, &'static st
             2,
             &settings.integer("cur_round", 1).to_string(),
         )
-        .await?;
+        .await
+        .map_err(ResetError::Failed)?;
     for table in TOURNAMENT_TABLES {
         sqlx::query(AssertSqlSafe(format!("DELETE FROM `{table}`")))
             .execute(&mut *db)
@@ -172,22 +196,25 @@ async fn reset_tournament(app: &App, revision: &str) -> Result<bool, &'static st
             .map_err(|error| {
                 let code = error.as_database_error().and_then(|error| error.code());
                 eprintln!("Could not clear table {table} (database code {code:?})");
-                "Could not clear tournament data"
+                ResetError::Failed("Could not clear tournament data")
             })?;
     }
     sqlx::query("DELETE FROM tab_tabsettings WHERE id <> ?")
         .bind(setting)
         .execute(&mut *db)
         .await
-        .map_err(|_| "Could not reset tournament settings")?;
-    crate::schema::tournament_defaults(&mut db).await?;
-    let next_revision = passwords::random_secret()?;
+        .map_err(|_| ResetError::Failed("Could not reset tournament settings"))?;
+    crate::schema::tournament_defaults(&mut db)
+        .await
+        .map_err(ResetError::Failed)?;
+    let next_revision = passwords::random_secret().map_err(ResetError::Failed)?;
     settings::put(&mut db, REVISION, SettingValue::Text(&next_revision))
         .await
-        .map_err(|_| "Could not update tournament revision")?;
+        .map_err(|_| ResetError::Failed("Could not update tournament revision"))?;
     db.commit()
         .await
-        .map_err(|_| "Could not finish tournament reset")?;
+        .map_err(|_| ResetError::Failed("Could not finish tournament reset"))?;
+    app.public_cache.clear_bracket_data();
     Ok(true)
 }
 

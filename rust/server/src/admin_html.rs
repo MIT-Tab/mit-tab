@@ -707,6 +707,12 @@ pub async fn log_action(
     flag: u8,
     message: String,
 ) -> Result<u64, sqlx::Error> {
+    let app_label = crate::admin_changelist::application(model);
+    sqlx::query("INSERT IGNORE INTO django_content_type (app_label, model) VALUES (?, ?)")
+        .bind(app_label)
+        .bind(model)
+        .execute(&mut *db)
+        .await?;
     let result = sqlx::query(
         "INSERT INTO django_admin_log (action_time, object_id, object_repr, action_flag,
             change_message, content_type_id, user_id)
@@ -717,7 +723,7 @@ pub async fn log_action(
     .bind(description.chars().take(200).collect::<String>())
     .bind(flag)
     .bind(message)
-    .bind(crate::admin_changelist::application(model))
+    .bind(app_label)
     .bind(model)
     .bind(user)
     .execute(db)

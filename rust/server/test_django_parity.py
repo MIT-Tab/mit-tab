@@ -12465,3 +12465,236 @@ def test_native_staff_invite_tokens_invalidate_on_account_changes(html_assets):
         assert post(path_db, setup)[0] == 200
 
 
+@pytest.mark.django_db(transaction=True)
+def test_queued_staff_mutations_reauthorize_after_lock_release(tmp_path):
+    from time import monotonic, sleep
+
+    TabSettings.set("cur_round", 2)
+    TabSettings.set("tot_rounds", 5)
+    TabSettings.set("pairing_released", 0)
+    school = School.objects.create(name="Queued Lock School")
+    judge = Judge.objects.create(name="Secret Rank Judge", rank=Decimal("9.75"))
+    board_group = Group.objects.create(name="APDA Board")
+    csrf = "b" * 32
+
+    def run_queued(port, username, path, form, revoke_fn):
+        session = legacy_tab_session(username)
+        user = get_user_model().objects.get(username=username)
+        headers = {"Cookie": f"sessionid={session}; csrftoken={csrf}"}
+
+        def send_post():
+            return request(port, path, method="POST",
+                           form={"csrfmiddlewaretoken": csrf, **form},
+                           extra_headers=headers)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                TabSettings.objects.select_for_update().get(key="cur_round")
+                pending = pool.submit(send_post)
+                deadline = monotonic() + 3
+                blocked = False
+                while monotonic() < deadline:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SHOW FULL PROCESSLIST")
+                        blocked = any(
+                            row[3] == connection.settings_dict["NAME"] and row[7]
+                            and "tab_tabsettings" in row[7] and "cur_round" in row[7]
+                            and "FOR UPDATE" in row[7]
+                            for row in cursor.fetchall()
+                        )
+                    if blocked:
+                        break
+                    sleep(0.025)
+                assert blocked, f"Queued mutation {path} did not reach cur_round lock"
+                revoke_fn(user)
+            return pending.result(timeout=6)
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    with rust_server(overrides={"BACKUP_PREFIX": str(backup_dir), "BACKUP_STORAGE": "LOCAL"}) as port:
+        # Seed a real local backup first so backup_restore::restore passes parse() and hits lock_round().
+        prep_session = legacy_tab_session("queued-backup-maker")
+        prep_headers = {"Cookie": f"sessionid={prep_session}; csrftoken={csrf}"}
+        created = request(port, "/pairing/backup/", method="POST",
+                          form={"csrfmiddlewaretoken": csrf, "backup_name": "QueuedSnapshot"},
+                          extra_headers=prep_headers)
+        assert created[0] == 302
+        backups = sorted(backup_dir.glob("*.dump.sql"))
+        assert len(backups) == 1
+        backup_key = backups[0].name[:-len(".dump.sql")]
+
+        # 1. Queued /pairing/release/ blocked after user is added to APDA Board
+        status, headers, body = run_queued(
+            port, "queued-release-user", "/pairing/release/", {"round": "1"},
+            lambda u: u.groups.add(board_group),
+        )
+        assert (status, headers["Location"]) == (302, "/403/")
+        assert TabSettings.get("pairing_released", use_cache=False) == 0
+
+        # 2. Queued /pairings/quick_judge_checkin/ blocked after user is deactivated; no rank leaked
+        status, headers, body = run_queued(
+            port, "queued-checkin-user", "/pairings/quick_judge_checkin/",
+            {"judge_id": str(judge.id), "round_number": "1"},
+            lambda u: get_user_model().objects.filter(pk=u.pk).update(is_active=False),
+        )
+        assert (status, headers["Location"]) == (302, "/403/")
+        assert b"9.75" not in body and b"Secret Rank Judge" not in body
+        assert not CheckIn.objects.filter(judge=judge, round_number=1).exists()
+
+        # 3. Queued /backup/restore/<key>/ blocked after user is added to APDA Board
+        marker = School.objects.create(name="Post-Backup Marker School")
+        status, headers, body = run_queued(
+            port, "queued-restore-user", f"/backup/restore/{backup_key}/",
+            {"confirm": "1"},
+            lambda u: u.groups.add(board_group),
+        )
+        assert (status, headers["Location"]) == (302, "/403/")
+        assert School.objects.filter(pk=marker.pk).exists()
+        assert School.objects.filter(pk=school.pk).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_single_connection_pool_handles_invites_and_missing_motions_without_deadlock(html_assets):
+    from django.utils.encoding import force_bytes
+    from django.utils.http import urlsafe_base64_encode
+
+    tab = legacy_tab_session("pool1-tab")
+    TabSettings.set("cur_round", 1)
+    TabSettings.set("tot_rounds", 5)
+    TabSettings.set("motions_enabled", 1)
+    TabSettings.set("start_tournament_wizard_completed", 1)
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
+    deliveries = []
+    with mock_registration_directory(deliveries) as fixture, rust_server(overrides={
+            **html_assets,
+            "MITTAB_DATABASE_POOL_SIZE": "1",
+            "MITTAB_DATABASE_ACQUIRE_TIMEOUT_SECONDS": "3",
+            "MITTAB_SCHOOL_DIRECTORY_URL": "",
+            "AWS_SES_ACCESS_KEY_ID": "fixture-access",
+            "AWS_SES_SECRET_ACCESS_KEY": "fixture-secret",
+            "MITTAB_SES_ENDPOINT": fixture,
+            "EMAIL_FROM_ADDRESS": "tab@example.test",
+            "MITTAB_PUBLIC_URL": "https://tournament.example.test",
+    }) as port:
+        csrf = "c" * 32
+        tab_headers = {"Cookie": f"sessionid={tab}; csrftoken={csrf}"}
+        anon_headers = {"Cookie": f"csrftoken={csrf}"}
+
+        sent = request(port, "/staff/invite/", method="POST", extra_headers=tab_headers, form={
+            "csrfmiddlewaretoken": csrf,
+            "email": "pool1-invite@example.test",
+            "username": "pool1-invite",
+            "permission_preset": "checkin_helper",
+        })
+        assert sent[0] == 302
+        text = deliveries[0]["Content"]["Simple"]["Body"]["Text"]["Data"]
+        valid_path = re.search(
+            r"https://tournament\.example\.test(/public/staff-invite/[^\s]+)", text
+        ).group(1)
+        user = get_user_model().objects.get(username="pool1-invite")
+        invalid_path = f"/public/staff-invite/{urlsafe_base64_encode(force_bytes(user.id))}/{'x' * 43}/"
+
+        # Valid invite GET, invalid invite GET, invalid-token POST, invalid-password POST
+        assert request(port, valid_path)[0] == 200
+        invalid_get = request(port, invalid_path)
+        assert invalid_get[0] == 200 and b"has already been used" in invalid_get[2]
+        invalid_post = request(port, invalid_path, method="POST", extra_headers=anon_headers, form={
+            "csrfmiddlewaretoken": csrf,
+            "new_password1": "valid_password_123#",
+            "new_password2": "valid_password_123#",
+        })
+        assert invalid_post[0] == 200 and b"has already been used" in invalid_post[2]
+        bad_pw_post = request(port, valid_path, method="POST", extra_headers=anon_headers, form={
+            "csrfmiddlewaretoken": csrf,
+            "new_password1": "short",
+            "new_password2": "different",
+        })
+        assert bad_pw_post[0] == 422
+
+        # Missing motion edit GET, edit POST, delete POST, toggle POST all return 404 (not 503 deadlock)
+        assert request(port, "/motions/999999/edit/", cookie=tab)[0] == 404
+        for path in ("/motions/999999/edit/", "/motions/999999/delete/", "/motions/999999/toggle/"):
+            resp = request(port, path, method="POST", extra_headers=tab_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "motion_revision": "stale",
+                "round_selection": "inround:1",
+                "motion_text": "Text",
+            })
+            assert resp[0] == 404, (path, resp[0])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_fresh_rust_init_seeds_content_types_for_admin_notices_and_history(html_assets):
+    fresh_db = f"{connection.settings_dict['NAME']}_fresh_init"
+    with connection.cursor() as cursor:
+        cursor.execute(f"DROP DATABASE IF EXISTS `{fresh_db}`")
+        cursor.execute(f"CREATE DATABASE `{fresh_db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+    try:
+        init_res = rust_command("init", fresh_db, overrides={
+            "TAB_PASSWORD": "fresh_tab_password_123",
+            "ENTRY_PASSWORD": "fresh_entry_password_123",
+        })
+        assert init_res.returncode == 0, init_res.stderr
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"UPDATE `{fresh_db}`.tab_tabsettings SET value = 1, value_string = NULL "
+                "WHERE `key` = 'start_tournament_wizard_completed'"
+            )
+        with rust_server(overrides={**html_assets, "MYSQL_DATABASE": fresh_db}) as port:
+            status, headers, _ = sign_in(port, "tab", "fresh_tab_password_123")
+            assert status == 302
+            cookies = load_cookies(headers)
+            session = cookies["sessionid"].value
+            csrf = cookies["csrftoken"].value
+            auth_headers = {"Cookie": f"sessionid={session}; csrftoken={csrf}"}
+
+            add_resp = request(port, "/admin/tab/school/add/", method="POST", extra_headers=auth_headers, form={
+                "csrfmiddlewaretoken": csrf,
+                "name": "Fresh Init Academy",
+                "apda_id": "",
+                "_save": "Save",
+            })
+            assert add_resp[0] == 302 and add_resp[1]["Location"] == "/admin/tab/school/"
+            notice_cookies = load_cookies(add_resp[1])
+            list_cookie = f"sessionid={session}; csrftoken={csrf}"
+            for cname, morsel in notice_cookies.items():
+                list_cookie += f"; {cname}={morsel.value}"
+            list_status, _, list_body = request(port, "/admin/tab/school/", extra_headers={"Cookie": list_cookie})
+            assert list_status == 200
+            assert b"was added successfully" in list_body
+            assert b"Fresh Init Academy" in list_body
+
+            match = re.search(rb"/admin/tab/school/(\d+)/change/", list_body)
+            assert match, "Created school link missing from changelist"
+            school_id = match.group(1).decode()
+            hist_status, _, hist_body = request(port, f"/admin/tab/school/{school_id}/history/", cookie=session)
+            assert hist_status == 200
+            assert b"Added." in hist_body
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE IF EXISTS `{fresh_db}`")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_results_cache_hits_avoid_round_lock_and_arbitrary_host_eviction():
+    TabSettings.set("cur_round", 2)
+    TabSettings.set("tot_rounds", 5)
+    TabSettings.set("tournament_name", "Live Cache Tournament")
+    with rust_server() as port:
+        warm = request(port, LIVE, extra_headers={"Host": "primary.example.test"})
+        assert warm[0] == 200
+        assert json.loads(warm[2])["source_url"] == "http://primary.example.test"
+
+        # Hold cur_round FOR UPDATE; cache hits must succeed immediately even across different Host headers.
+        with transaction.atomic():
+            TabSettings.objects.select_for_update().get(key="cur_round")
+            for host in ("primary.example.test", "alpha.example.test", "beta.example.test"):
+                resp = request(port, LIVE, extra_headers={"Host": host})
+                assert resp[0] == 200
+                data = json.loads(resp[2])
+                assert data["source_url"] == f"http://{host}"
+                assert data["tournament"]["name"] == "Live Cache Tournament"
+
+
+

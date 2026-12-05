@@ -64,16 +64,13 @@ async fn checkin(
     if !login::valid_csrf(&headers, token) {
         return login::csrf_error();
     }
-    let Actor::User {
-        id, board: false, ..
-    } = actor
-    else {
+    if !matches!(actor, Actor::User { board: false, .. }) {
         return access::access_denied();
-    };
+    }
     let Ok(round) = fields.get("round_number").parse::<i32>() else {
         return checkin_error(StatusCode::BAD_REQUEST, "Invalid round");
     };
-    match enter_checkin(&app, id, round, &fields).await {
+    match enter_checkin(&app, actor, &headers, round, &fields).await {
         Ok((id, name, rank, created)) => {
             if fields.flag("redirect") {
                 access::found("/pairings/status/")
@@ -83,8 +80,14 @@ async fn checkin(
                 ))
             }
         }
-        Err((status, error)) => checkin_error(status, error),
+        Err(CheckinError::Denied) => access::access_denied(),
+        Err(CheckinError::Error(status, error)) => checkin_error(status, error),
     }
+}
+
+enum CheckinError {
+    Denied,
+    Error(StatusCode, &'static str),
 }
 
 fn checkin_error(status: StatusCode, reason: &str) -> Response {
@@ -93,20 +96,28 @@ fn checkin_error(status: StatusCode, reason: &str) -> Response {
 
 async fn enter_checkin(
     app: &App,
-    user: i32,
+    actor: Actor,
+    headers: &HeaderMap,
     round: i32,
     fields: &Fields,
-) -> Result<(i32, String, String, bool), (StatusCode, &'static str)> {
-    const DATABASE: (StatusCode, &str) = (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Could not check in the judge.",
-    );
-    let invalid = |problem| (StatusCode::BAD_REQUEST, problem);
-    let mut db = app.db.begin().await.map_err(|_| DATABASE)?;
-    lock_round(&mut db).await.map_err(|_| DATABASE)?;
+) -> Result<(i32, String, String, bool), CheckinError> {
+    let database = || {
+        CheckinError::Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not check in the judge.",
+        )
+    };
+    let invalid = |problem| CheckinError::Error(StatusCode::BAD_REQUEST, problem);
+    let mut db = app.db.begin().await.map_err(|_| database())?;
+    lock_round(&mut db).await.map_err(|_| database())?;
+    let user = match access::settings_actor(&mut db, app, actor, headers).await {
+        Ok(Actor::User { id, .. }) => id,
+        Err(access::PortalAccessError::Database) => return Err(database()),
+        _ => return Err(CheckinError::Denied),
+    };
     let settings = Settings::load(&mut db, &["tot_rounds"])
         .await
-        .map_err(|_| DATABASE)?;
+        .map_err(|_| database())?;
     if !(0..=settings.integer("tot_rounds", 5)).contains(&round) {
         return Err(invalid("Invalid round"));
     }
@@ -126,7 +137,7 @@ async fn enter_checkin(
             rank.parse::<f64>()
                 .ok()
                 .filter(|rank| rank.is_finite())
-                .ok_or(invalid("Invalid rank"))?
+                .ok_or_else(|| invalid("Invalid rank"))?
         };
         draft.push("rank", format!("{value:.2}"));
         for school in fields
@@ -150,12 +161,12 @@ async fn enter_checkin(
         .await
         .map_err(|error| match error {
             staff_roster_data::Error::Invalid(error) => invalid(error),
-            _ => DATABASE,
+            _ => database(),
         })?
     } else {
         existing
             .parse::<i32>()
-            .map_err(|_| (StatusCode::NOT_FOUND, "Judge not found"))?
+            .map_err(|_| CheckinError::Error(StatusCode::NOT_FOUND, "Judge not found"))?
     };
     let (name, rank) = sqlx::query_as::<_, (String, String)>(
         "SELECT name, CAST(`rank` AS CHAR) FROM tab_judge WHERE id = ?",
@@ -163,11 +174,14 @@ async fn enter_checkin(
     .bind(judge)
     .fetch_optional(&mut *db)
     .await
-    .map_err(|_| DATABASE)?
-    .ok_or((StatusCode::NOT_FOUND, "Judge not found"))?;
+    .map_err(|_| database())?
+    .ok_or(CheckinError::Error(
+        StatusCode::NOT_FOUND,
+        "Judge not found",
+    ))?;
     sqlx::query("INSERT INTO tab_checkin (judge_id, round_number) VALUES (?, ?) ON DUPLICATE KEY UPDATE round_number = round_number")
-        .bind(judge).bind(round).execute(&mut *db).await.map_err(|_| DATABASE)?;
-    db.commit().await.map_err(|_| DATABASE)?;
+        .bind(judge).bind(round).execute(&mut *db).await.map_err(|_| database())?;
+    db.commit().await.map_err(|_| database())?;
     Ok((judge, name, rank, created))
 }
 

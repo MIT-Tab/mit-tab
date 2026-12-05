@@ -547,18 +547,11 @@ pub async fn home(
 
 pub async fn live_results(
     app: &App,
-    source: &str,
     load: impl for<'db> AsyncFnOnce(&'db mut MySqlConnection) -> Result<Response, sqlx::Error>,
 ) -> Response {
-    render_response(
-        app,
-        Actor::Anonymous,
-        Page::LiveResults,
-        Some(source.into()),
-        load,
-    )
-    .await
-    .unwrap_or_else(|_| unavailable())
+    render_response(app, Actor::Anonymous, Page::LiveResults, None, load)
+        .await
+        .unwrap_or_else(|_| unavailable())
 }
 
 async fn render_response(
@@ -583,8 +576,7 @@ async fn render_response(
     // A warm page needs one consistent SQL read. Only rendering a cache miss
     // needs a transaction spanning the revision query and the page queries.
     let mut refresh = None;
-    if page != Page::LiveResults
-        && let Some(key) = &cache_key
+    if let Some(key) = &cache_key
         && app.public_cache.has_entry(key)
     {
         let cached = async {

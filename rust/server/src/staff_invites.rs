@@ -352,6 +352,15 @@ pub async fn send(
     let origin = email::origin(headers).ok_or("The tournament URL could not be determined.")?;
     let mut tx = app.db.begin().await.map_err(|_| DATABASE)?;
     lock_round(&mut tx).await.map_err(|_| DATABASE)?;
+    match access::refreshed_user(&mut tx, app, actor, headers).await {
+        Ok(Actor::User {
+            board: false,
+            superuser: true,
+            ..
+        }) => {}
+        Err(access::PortalAccessError::Database) => return Err(DATABASE),
+        _ => return Err("Staff invitations require full tab staff access."),
+    }
     let settings = Settings::load(
         &mut tx,
         &["start_tournament_wizard_completed", INVITE_COUNT],
@@ -489,30 +498,53 @@ pub async fn send(
         context! { username, invite_url => &url },
     )
     .map_err(|_| DATABASE)?;
-    let result = if let Some(mailer) = email::service() {
-        mailer.send(&message).await
-    } else {
-        Err("Email delivery is unavailable.")
+    let Some(mailer) = email::service() else {
+        tx.rollback().await.map_err(|_| DATABASE)?;
+        if let Ok(mut db) = app.db.acquire().await {
+            let _ = invite_log(
+                &mut db,
+                username,
+                email,
+                &message,
+                Some("Email delivery is unavailable."),
+            )
+            .await;
+        }
+        return Err("Email delivery is unavailable.");
     };
-    match result {
+    tx.commit().await.map_err(|_| DATABASE)?;
+    match mailer.send(&message).await {
         Ok(()) => {
-            invite_log(&mut tx, username, email, &message, None)
+            let mut log_tx = app.db.begin().await.map_err(|_| DATABASE)?;
+            invite_log(&mut log_tx, username, email, &message, None)
                 .await
                 .map_err(|_| DATABASE)?;
-            let count = settings
-                .integer(INVITE_COUNT, 0)
-                .saturating_add(i32::from(setup));
-            if setup {
-                settings::put(&mut tx, INVITE_COUNT, SettingValue::Number(count))
+            let count = if setup {
+                lock_round(&mut log_tx).await.map_err(|_| DATABASE)?;
+                let current = Settings::load(&mut log_tx, &[INVITE_COUNT])
+                    .await
+                    .map_err(|_| DATABASE)?
+                    .integer(INVITE_COUNT, 0)
+                    .saturating_add(1);
+                settings::put(&mut log_tx, INVITE_COUNT, SettingValue::Number(current))
                     .await
                     .map_err(|_| DATABASE)?;
-            }
-            tx.commit().await.map_err(|_| DATABASE)?;
+                current
+            } else {
+                settings.integer(INVITE_COUNT, 0)
+            };
+            log_tx.commit().await.map_err(|_| DATABASE)?;
             Ok(count)
         }
         Err(error) => {
-            tx.rollback().await.map_err(|_| DATABASE)?;
             if let Ok(mut db) = app.db.acquire().await {
+                let _ = sqlx::query(
+                    "DELETE FROM mittab_staff_invite_token WHERE user_id = ? AND token_hash = ?",
+                )
+                .bind(id)
+                .bind(hash.as_ref())
+                .execute(&mut *db)
+                .await;
                 let _ = invite_log(&mut db, username, email, &message, Some(error)).await;
             }
             Err(error)
@@ -673,13 +705,16 @@ pub async fn confirm(
     let Some(id) = user_id(&uid) else {
         return confirmation(&app, actor, &headers, &path, false, None).await;
     };
-    let Ok(mut db) = app.db.acquire().await else {
-        return unavailable();
+    let valid = {
+        let Ok(mut db) = app.db.acquire().await else {
+            return unavailable();
+        };
+        match valid_user(&app, &mut db, id, &token, false).await {
+            Ok(user) => user.is_some(),
+            Err(_) => return unavailable(),
+        }
     };
-    match valid_user(&app, &mut db, id, &token, false).await {
-        Ok(user) => confirmation(&app, actor, &headers, &path, user.is_some(), None).await,
-        Err(_) => unavailable(),
-    }
+    confirmation(&app, actor, &headers, &path, valid, None).await
 }
 
 #[derive(Deserialize)]
@@ -708,7 +743,10 @@ pub async fn accept(
     };
     let username = match valid_user(&app, &mut tx, id, &token, true).await {
         Ok(Some(name)) => name,
-        Ok(None) => return confirmation(&app, actor, &headers, &path, false, None).await,
+        Ok(None) => {
+            drop(tx);
+            return confirmation(&app, actor, &headers, &path, false, None).await;
+        }
         Err(_) => return unavailable(),
     };
     let password = form.new_password1;
@@ -721,6 +759,7 @@ pub async fn accept(
             "password" | "password1" | "12345678" | "letmein123" | "qwerty123"
         );
     if !valid {
+        drop(tx);
         return confirmation(
             &app,
             actor,

@@ -240,29 +240,47 @@ async fn one<'e>(
     Ok(row.map(Motion::from))
 }
 
+enum MotionLookupError {
+    Missing,
+    Conflict,
+    Database,
+}
+
 async fn reviewed_motion(
     app: &App,
     db: &mut MySqlConnection,
-    actor: Actor,
     headers: &HeaderMap,
     id: i32,
     revision: &str,
-) -> Result<Motion, Box<Response>> {
+) -> Result<Motion, MotionLookupError> {
     let Some(motion) = one(db, id, true)
         .await
-        .map_err(|_| Box::new(unavailable()))?
+        .map_err(|_| MotionLookupError::Database)?
     else {
-        return Err(Box::new(
-            administration::not_found_page(app, actor, &format!("/motions/{id}/edit/")).await,
-        ));
+        return Err(MotionLookupError::Missing);
     };
     if !motion
         .proof(headers)
         .is_some_and(|proof| proof.verified(app, revision))
     {
-        return Err(Box::new(motion_conflict()));
+        return Err(MotionLookupError::Conflict);
     }
     Ok(motion)
+}
+
+async fn lookup_error_response(
+    app: &App,
+    actor: Actor,
+    id: i32,
+    error: MotionLookupError,
+) -> Response {
+    match error {
+        MotionLookupError::Missing => {
+            administration::not_found_page(app, actor, &format!("/motions/{id}/edit/")).await
+        }
+        MotionLookupError::Conflict => motion_conflict(),
+        MotionLookupError::Database => unavailable(),
+    }
 }
 
 fn motion_conflict() -> Response {
@@ -388,6 +406,7 @@ async fn render_edit(
         let motion = match one(&mut *db, id, false).await {
             Ok(Some(motion)) => motion,
             Ok(None) => {
+                drop(db);
                 return administration::not_found_page(app, actor, &format!("/motions/{id}/edit/"))
                     .await;
             }
@@ -474,11 +493,13 @@ pub async fn save(
     let Ok(mut tx) = app.db.begin().await else {
         return unavailable();
     };
-    let motion =
-        match reviewed_motion(&app, &mut tx, actor, &headers, id, &form.motion_revision).await {
-            Ok(motion) => motion,
-            Err(response) => return *response,
-        };
+    let motion = match reviewed_motion(&app, &mut tx, &headers, id, &form.motion_revision).await {
+        Ok(motion) => motion,
+        Err(error) => {
+            drop(tx);
+            return lookup_error_response(&app, actor, id, error).await;
+        }
+    };
     let round = match validate(&form) {
         Ok(round) => round,
         Err(notice) => {
@@ -521,10 +542,9 @@ pub async fn delete(
     let Ok(mut tx) = app.db.begin().await else {
         return unavailable();
     };
-    if let Err(response) =
-        reviewed_motion(&app, &mut tx, actor, &headers, id, &form.motion_revision).await
-    {
-        return *response;
+    if let Err(error) = reviewed_motion(&app, &mut tx, &headers, id, &form.motion_revision).await {
+        drop(tx);
+        return lookup_error_response(&app, actor, id, error).await;
     }
     if sqlx::query("DELETE FROM tab_motion WHERE id = ?")
         .bind(id)
@@ -551,11 +571,13 @@ pub async fn toggle(
     let Ok(mut tx) = app.db.begin().await else {
         return unavailable();
     };
-    let motion =
-        match reviewed_motion(&app, &mut tx, actor, &headers, id, &form.motion_revision).await {
-            Ok(motion) => motion,
-            Err(response) => return *response,
-        };
+    let motion = match reviewed_motion(&app, &mut tx, &headers, id, &form.motion_revision).await {
+        Ok(motion) => motion,
+        Err(error) => {
+            drop(tx);
+            return lookup_error_response(&app, actor, id, error).await;
+        }
+    };
     let published = !motion.published;
     if sqlx::query(
         "UPDATE tab_motion SET is_published = ?, updated_at = UTC_TIMESTAMP(6) WHERE id = ?",

@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use axum::http::HeaderMap;
 use sqlx::{AssertSqlSafe, Connection, MySqlConnection};
 
 use crate::{
-    App, backup_dump, backups::BackupError, schema, settings::Settings, staff_pairing::lock_round,
+    App, access, backup_dump, backups::BackupError, legacy_session::Actor, schema,
+    settings::Settings, staff_pairing::lock_round,
 };
 
 #[derive(Debug)]
 pub enum RestoreError {
     Backup(BackupError),
     Invalid(&'static str),
+    Denied,
     Database,
 }
 
@@ -25,7 +28,12 @@ impl From<BackupError> for RestoreError {
     }
 }
 
-pub async fn restore(app: &App, key: &str) -> Result<(), RestoreError> {
+pub async fn restore(
+    app: &App,
+    actor: Actor,
+    headers: &HeaderMap,
+    key: &str,
+) -> Result<(), RestoreError> {
     let content = app.backups.content(key).await?;
     let dump = backup_dump::parse(&content).map_err(RestoreError::Invalid)?;
     let mut db = app.db.acquire().await?;
@@ -34,6 +42,11 @@ pub async fn restore(app: &App, key: &str) -> Result<(), RestoreError> {
     db.close_on_drop();
     let mut transaction = db.begin().await?;
     lock_round(&mut transaction).await?;
+    match access::settings_actor(&mut transaction, app, actor, headers).await {
+        Ok(Actor::User { .. }) => {}
+        Err(access::PortalAccessError::Database) => return Err(RestoreError::Database),
+        _ => return Err(RestoreError::Denied),
+    }
     let round = Settings::load(&mut transaction, &["cur_round"])
         .await?
         .integer("cur_round", 1)
@@ -43,6 +56,7 @@ pub async fn restore(app: &App, key: &str) -> Result<(), RestoreError> {
         .await?;
     apply(&mut transaction, dump).await?;
     transaction.commit().await?;
+    app.public_cache.clear_bracket_data();
     Ok(())
 }
 

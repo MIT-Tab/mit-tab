@@ -98,10 +98,23 @@ async fn respond(app: &App, headers: HeaderMap, include_import: bool) -> Respons
     };
     let source = format!("{scheme}://{host}");
     if !include_import {
-        return public_cache::live_results(app, &source, async |db| {
-            Ok(private(Json(payload(db, &source, false).await?)))
+        let cached = public_cache::live_results(app, async |db| {
+            Ok(private(Json(payload(db, "", false).await?)))
         })
         .await;
+        if cached.status() != axum::http::StatusCode::OK {
+            return cached;
+        }
+        let Ok(bytes) = axum::body::to_bytes(cached.into_body(), 16 * 1024 * 1024).await else {
+            return unavailable();
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return unavailable();
+        };
+        if let Some(object) = value.as_object_mut() {
+            object.insert("source_url".into(), serde_json::Value::String(source));
+        }
+        return private(Json(value));
     }
     let result = async {
         let mut db = app.db.begin().await?;
