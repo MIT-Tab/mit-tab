@@ -217,7 +217,13 @@ pub async fn adjust(
         }
     }
     tx.commit().await?;
-    app.public_cache.evict_inround_pairings();
+    if kind == Debate::Outround {
+        app.public_cache.clear_bracket_data();
+        app.public_cache.evict_outround_publication(0);
+        app.public_cache.evict_outround_publication(1);
+    } else {
+        app.public_cache.evict_inround_pairings();
+    }
     Ok(result)
 }
 

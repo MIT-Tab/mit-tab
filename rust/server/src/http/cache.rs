@@ -1108,7 +1108,9 @@ mod tests {
         };
         // Leader finishes and drops guard BEFORE follower starts awaiting.
         drop(guard);
-        wait_for_flight(rx).await;
+        tokio::time::timeout(Duration::from_secs(1), wait_for_flight(rx))
+            .await
+            .expect("completed flight should wake follower immediately");
         assert!(matches!(cache.begin_render_flight(&key), Flight::Leader(_)));
     }
 

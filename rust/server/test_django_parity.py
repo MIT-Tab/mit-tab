@@ -13089,8 +13089,8 @@ def test_public_cache_handles_parallel_load_under_two_connection_pool(html_asset
     PublicDisplaySetting.objects.update_or_create(
         slug="team",
         defaults={
-            "label": "Team Rankings",
-            "display_type": "rankings",
+            "label": "Team",
+            "display_type": "ranking",
             "is_enabled": True,
             "max_visible": 50,
             "round_number": 1,
@@ -13125,7 +13125,7 @@ def test_public_cache_handles_parallel_load_under_two_connection_pool(html_asset
         csrf = load_cookies(headers)["csrftoken"].value
         toggled = request(
             port,
-            "/pairings/release/",
+            "/pairing/release/",
             method="POST",
             extra_headers={"Cookie": f"sessionid={tab}; csrftoken={csrf}"},
             form={"csrfmiddlewaretoken": csrf, "round": "1"},
