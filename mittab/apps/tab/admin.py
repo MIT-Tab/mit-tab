@@ -37,11 +37,30 @@ from mittab.apps.tab.board_audit import (
 )
 
 
+_PROTECTED_CHANGE_MESSAGES = (
+    "Account or group not found.",
+    "Confirm deletion before continuing.",
+    "Confirm the deletion first.",
+    "Remove this debater from their team before deleting the debater.",
+    "This group changed. Reload it before saving.",
+    "This group is used by MIT-Tab’s access rules.",
+    "This group’s name is used by MIT-Tab’s access rules.",
+    "This room is assigned to a round.",
+    "This school has teams, affiliated judges, or registrations.",
+    "Unable to complete this request.",
+    "Use a different administrator account to delete this user.",
+    "You do not have permission to delete related records.",
+    LATER_STAGE,
+)
+_PROTECTED_CHANGE_TEXT = {text: text for text in _PROTECTED_CHANGE_MESSAGES}
+
+
 class ProtectedAdminChange(Exception):
     """A safeguard rejected a change to a managed admin record."""
 
     def __init__(self, message, status=None):
         super().__init__(message)
+        self.message = message
         self.status = status
 
 
@@ -68,7 +87,8 @@ def _lock_current_admin_session(request, database):
 
 
 def _protected_deletion_response(error, status):
-    return HttpResponse(str(error), status=error.status or status, content_type="text/plain; charset=utf-8",
+    body = _PROTECTED_CHANGE_TEXT.get(error.message, "This change cannot be completed.")
+    return HttpResponse(body, status=error.status or status, content_type="text/plain; charset=utf-8",
                         headers={"Cache-Control": "private, no-store"})
 
 
