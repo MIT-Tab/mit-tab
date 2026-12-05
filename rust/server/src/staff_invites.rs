@@ -1,26 +1,26 @@
 use axum::{
     Extension, Form,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{NaiveDate, NaiveDateTime, Utc};
-use minijinja::context;
+use minijinja::{Value, context};
 use ring::{digest, hmac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{MySqlConnection, Row};
 
 use crate::{
     App, access,
     email::{self, Email},
-    html::{self, Navigation},
+    legacy_html::{self, escape},
     legacy_session::Actor,
     login, passwords,
     registration_form::{length, valid_email},
     settings::{self, SettingValue, Settings},
     staff_pairing::lock_round,
-    unavailable,
+    staff_roster_notice, unavailable,
 };
 
 const PATH: &str = "/staff/invite/";
@@ -56,6 +56,92 @@ pub const ROLES: &[(&str, &str, Option<&str>)] = &[
     ),
 ];
 
+#[derive(Serialize)]
+struct PresetDetail {
+    value: &'static str,
+    label: &'static str,
+    summary: &'static str,
+    can: &'static [&'static str],
+    cannot: &'static [&'static str],
+}
+
+const PRESET_DETAILS: &[PresetDetail] = &[
+    PresetDetail {
+        value: "full_tab_staff",
+        label: "Full power tab staff",
+        summary: "Unrestricted tab staff access.",
+        can: &[
+            "Access all tab staff pages and workflows.",
+            "Invite staff and manage permission presets.",
+            "Change settings, run pairings, manage scratches, and use admin tools.",
+        ],
+        cannot: &[],
+    },
+    PresetDetail {
+        value: "add_scratches",
+        label: "Add scratches",
+        summary: "One-purpose scratch entry role.",
+        can: &["Open the Add Scratch page and submit new scratches."],
+        cannot: &[
+            "View existing scratches.",
+            "See whether a submitted scratch already exists.",
+            "Access other tab staff pages.",
+        ],
+    },
+    PresetDetail {
+        value: "manage_scratches",
+        label: "Create and view scratches",
+        summary: "Scratch entry plus read-only scratch review.",
+        can: &[
+            "Add new scratches.",
+            "View global, team, and judge scratch lists.",
+        ],
+        cannot: &[
+            "Modify or delete existing scratches.",
+            "Access data entry, check-in, settings, or pairing pages.",
+        ],
+    },
+    PresetDetail {
+        value: "checkin_helper",
+        label: "Check-in helper",
+        summary: "Check-in desk role.",
+        can: &[
+            "View the batch check-in page.",
+            "Check in or undo check-ins for teams, judges, and rooms.",
+        ],
+        cannot: &[
+            "Create or edit tournament data.",
+            "View scratches, settings, pairings, or email management.",
+        ],
+    },
+    PresetDetail {
+        value: "data_entry_helper",
+        label: "Data entry helper",
+        summary: "Roster and room data maintenance role.",
+        can: &[
+            "View, create, edit, and delete debaters, teams, schools, judges, and rooms.",
+            "Bulk import teams, judges, and rooms.",
+        ],
+        cannot: &[
+            "View or modify scratches.",
+            "Change check-ins, settings, pairings, rankings, backups, or email management.",
+        ],
+    },
+    PresetDetail {
+        value: "tab_assistant",
+        label: "Tab assistant",
+        summary: "Data entry plus check-in support.",
+        can: &[
+            "Do everything in Check-in helper.",
+            "Do everything in Data entry helper.",
+        ],
+        cannot: &[
+            "View or modify scratches.",
+            "Change settings, pairings, rankings, backups, or email management.",
+        ],
+    },
+];
+
 #[derive(Deserialize)]
 pub struct InviteForm {
     #[serde(default)]
@@ -77,20 +163,15 @@ impl InviteForm {
     }
 }
 
-#[derive(Deserialize)]
-pub struct Feedback {
-    sent: Option<bool>,
-}
-
 pub async fn page(
+    State(app): State<App>,
     Extension(actor): Extension<Actor>,
     headers: HeaderMap,
-    Query(query): Query<Feedback>,
 ) -> Response {
     if !superuser(actor) {
         return access::access_denied();
     }
-    render(actor, &headers, None, query.sent == Some(true), None)
+    render(&app, actor, &headers, None, None).await
 }
 
 fn superuser(actor: Actor) -> bool {
@@ -104,30 +185,108 @@ fn superuser(actor: Actor) -> bool {
     )
 }
 
-fn render(
+fn invite_fields(form: Option<&InviteForm>) -> Vec<Value> {
+    let email = form.map_or("", |f| f.email.as_str());
+    let username = form.map_or("", |f| f.username.as_str());
+    let choice = form
+        .map(|f| f.permission_preset.as_str())
+        .filter(|role| !role.is_empty())
+        .unwrap_or("full_tab_staff");
+
+    let email_value = if email.is_empty() {
+        String::new()
+    } else {
+        format!(r#" value="{}""#, escape(email))
+    };
+    let email_field = context! {
+        label_tag => Value::from_safe_string(r#"<label for="id_email">Email:</label>"#.into()),
+        input => format!(r#"<input type="email" name="email"{email_value} maxlength="320" class="form-control" required id="id_email">"#),
+        errors => Vec::<&str>::new(),
+        checkbox => false,
+    };
+
+    let username_value = if username.is_empty() {
+        String::new()
+    } else {
+        format!(r#" value="{}""#, escape(username))
+    };
+    let username_field = context! {
+        label_tag => Value::from_safe_string(r#"<label for="id_username">Username:</label>"#.into()),
+        input => format!(
+            r#"<input type="text" name="username"{username_value} maxlength="150" class="form-control" aria-describedby="id_username_helptext" required id="id_username">"#
+        ),
+        help_text => "This is the username the invitee will use to sign in. For an existing staff account, enter that account's current username.",
+        help_id => "id_username_helptext",
+        errors => Vec::<&str>::new(),
+        checkbox => false,
+    };
+
+    let mut select = String::from(
+        r#"<select name="permission_preset" class="form-control" aria-describedby="id_permission_preset_helptext" id="id_permission_preset">"#,
+    );
+    for &(id, label, _) in ROLES {
+        let selected = if choice == id { " selected" } else { "" };
+        select.push_str(&format!(
+            "\n  <option value=\"{id}\"{selected}>{label}</option>\n"
+        ));
+    }
+    select.push_str("\n</select>");
+    let preset_field = context! {
+        label_tag => Value::from_safe_string(r#"<label for="id_permission_preset">Permission preset:</label>"#.into()),
+        input => select,
+        help_text => "Choose the narrowest role this staffer needs. Only full power tab staff can access the entire admin surface.",
+        help_id => "id_permission_preset_helptext",
+        errors => Vec::<&str>::new(),
+        checkbox => false,
+    };
+
+    vec![email_field, username_field, preset_field]
+}
+
+async fn render(
+    app: &App,
     actor: Actor,
     headers: &HeaderMap,
     error: Option<&str>,
-    sent: bool,
     form: Option<&InviteForm>,
 ) -> Response {
-    let Ok(csrf) = html::page_csrf(headers) else {
-        return unavailable();
-    };
-    let response = html::render(
-        "staff_invite.html",
-        context! {
-            title => "Invite Tab Staff", nav => Navigation::new(actor, true), csrf, roles => ROLES,
-            sent, error, email => form.map(|form| &form.email), username => form.map(|form| &form.username),
-            choice => form.map(|form| form.permission_preset.as_str()).filter(|role| !role.is_empty()).unwrap_or("full_tab_staff"),
-        },
-        if error.is_some() {
-            StatusCode::UNPROCESSABLE_ENTITY
-        } else {
-            StatusCode::OK
-        },
-    );
-    html::form_response(response, headers, &csrf)
+    let result = async {
+        let mut db = app.db.begin().await?;
+        let shell = legacy_html::shell(&mut db, actor, PATH).await?;
+        db.commit().await?;
+        let Ok(csrf) = login::TemplateCsrf::new(headers) else {
+            return Ok(unavailable());
+        };
+        let visible_fields = invite_fields(form);
+        let non_field_errors = error.map(|msg| {
+            Value::from_safe_string(format!(
+                r#"<ul class="errorlist nonfield"><li>{}</li></ul>"#,
+                escape(msg)
+            ))
+        });
+        let mut response = staff_roster_notice::render(
+            app,
+            headers,
+            PATH,
+            "tab/invite_staff.html",
+            shell,
+            context! {
+                title => "Invite Tab Staff",
+                csrf_input => csrf.input(),
+                form => context! { visible_fields, non_field_errors },
+                staff_preset_details => PRESET_DETAILS,
+            },
+            if error.is_some() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::OK
+            },
+        );
+        csrf.set_cookie(&mut response, headers);
+        Ok::<_, sqlx::Error>(response)
+    }
+    .await;
+    result.unwrap_or_else(|_| unavailable())
 }
 
 pub async fn submit(
@@ -143,8 +302,13 @@ pub async fn submit(
         return login::csrf_error();
     }
     match send(&app, &headers, actor, &form, false).await {
-        Ok(_) => access::found(format!("{PATH}?sent=true")),
-        Err(error) => render(actor, &headers, Some(error), false, Some(&form)),
+        Ok(_) => staff_roster_notice::saved(
+            &app,
+            &headers,
+            PATH,
+            &format!("Sent staff invite to {}.", form.email.trim()),
+        ),
+        Err(error) => render(&app, actor, &headers, Some(error), Some(&form)).await,
     }
 }
 
@@ -245,14 +409,25 @@ pub async fn send(
         sqlx::query(
             "INSERT INTO auth_user (username, password, email, first_name, last_name, is_staff, is_superuser, is_active, date_joined)
              VALUES (?, ?, ?, '', '', TRUE, ?, TRUE, UTC_TIMESTAMP(6))",
-        ).bind(username).bind(unusable).bind(email).bind(group.is_none()).execute(&mut *tx).await.map_err(|_| DATABASE)?
-            .last_insert_id() as i32
+        )
+        .bind(username)
+        .bind(unusable)
+        .bind(email)
+        .bind(group.is_none())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| DATABASE)?
+        .last_insert_id() as i32
     };
     sqlx::query(
         "DELETE m FROM auth_user_groups m JOIN auth_group g ON m.group_id = g.id WHERE m.user_id = ?
          AND g.name IN ('MIT-TAB: Add scratches', 'MIT-TAB: Create and view scratches', 'MIT-TAB: Check-in helper',
                         'MIT-TAB: Data entry helper', 'MIT-TAB: Tab assistant')",
-    ).bind(id).execute(&mut *tx).await.map_err(|_| DATABASE)?;
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| DATABASE)?;
     if let Some(group) = group {
         sqlx::query("INSERT INTO auth_group (name) VALUES (?) ON DUPLICATE KEY UPDATE name = name")
             .bind(group)
@@ -260,7 +435,11 @@ pub async fn send(
             .await
             .map_err(|_| DATABASE)?;
         sqlx::query("INSERT INTO auth_user_groups (user_id, group_id) SELECT ?, id FROM auth_group WHERE name = ?")
-            .bind(id).bind(group).execute(&mut *tx).await.map_err(|_| DATABASE)?;
+            .bind(id)
+            .bind(group)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DATABASE)?;
     }
     let token = passwords::random_secret()?;
     let hash = digest::digest(&digest::SHA256, token.as_bytes());
@@ -277,9 +456,25 @@ pub async fn send(
     .map_err(|_| DATABASE)?;
     let uid = URL_SAFE_NO_PAD.encode(id.to_string());
     let url = format!("{origin}/public/staff-invite/{uid}/{token}/");
-    let message = Email::simple(email.into(), "MIT-TAB staff invitation".into(), format!(
-        "Hello {username},\n\nYou have been invited to join the tournament staff in MIT-TAB.\n\nUsername: {username}\nSet your password: {url}\n\nThis link expires in three days."
-    )).with_link(&url, "Set Your Password");
+    let text_body = format!(
+        "Hello,\n\n\
+         You have been invited to join the MIT-TAB staff site as a tournament administrator.\n\n\
+         Username: {username}\n\n\
+         Use the link below to set your password and finish creating your account:\n\
+         {url}\n\n\
+         If you were not expecting this invitation, you can safely ignore this email.\n\n\
+         Thanks,\n\
+         The Tab Team",
+    );
+    let message = Email::templated(
+        email.into(),
+        "Your invitation to join MIT-TAB".into(),
+        text_body,
+        "emails/staff_invite.html",
+        "Set your password to finish creating your MIT-TAB staff account.",
+        context! { username, invite_url => &url },
+    )
+    .map_err(|_| DATABASE)?;
     let result = if let Some(mailer) = email::service() {
         mailer.send(&message).await
     } else {
@@ -318,10 +513,17 @@ async fn invite_log(
     message: &Email,
     error: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO tab_staffinviteemaillog (email_payload, username, email, successful, error_message, sent_at)
-                 VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6))")
-        .bind(message.snapshot()).bind(username).bind(address).bind(error.is_none()).bind(error.unwrap_or_default())
-        .execute(db).await?;
+    sqlx::query(
+        "INSERT INTO tab_staffinviteemaillog (email_payload, username, email, successful, error_message, sent_at)
+         VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6))",
+    )
+    .bind(message.snapshot())
+    .bind(username)
+    .bind(address)
+    .bind(error.is_none())
+    .bind(error.unwrap_or_default())
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -355,7 +557,11 @@ async fn valid_user(
         let hash = digest::digest(&digest::SHA256, token.as_bytes());
         let found: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM mittab_staff_invite_token WHERE user_id = ? AND token_hash = ? AND expires_at > UTC_TIMESTAMP(6))",
-        ).bind(id).bind(hash.as_ref()).fetch_one(db).await?;
+        )
+        .bind(id)
+        .bind(hash.as_ref())
+        .fetch_one(db)
+        .await?;
         return Ok(found.then_some(username));
     }
     Ok(app
@@ -424,14 +630,15 @@ pub async fn confirm(
     Path((uid, token)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    let path = format!("/public/staff-invite/{uid}/{token}/");
     let Some(id) = user_id(&uid) else {
-        return confirmation(actor, &headers, false, None);
+        return confirmation(&app, actor, &headers, &path, false, None).await;
     };
     let Ok(mut db) = app.db.acquire().await else {
         return unavailable();
     };
     match valid_user(&app, &mut db, id, &token, false).await {
-        Ok(user) => confirmation(actor, &headers, user.is_some(), None),
+        Ok(user) => confirmation(&app, actor, &headers, &path, user.is_some(), None).await,
         Err(_) => unavailable(),
     }
 }
@@ -453,15 +660,16 @@ pub async fn accept(
     if !login::valid_csrf(&headers, &form.csrfmiddlewaretoken) {
         return login::csrf_error();
     }
+    let path = format!("/public/staff-invite/{uid}/{token}/");
     let Some(id) = user_id(&uid) else {
-        return confirmation(actor, &headers, false, None);
+        return confirmation(&app, actor, &headers, &path, false, None).await;
     };
     let Ok(mut tx) = app.db.begin().await else {
         return unavailable();
     };
     let username = match valid_user(&app, &mut tx, id, &token, true).await {
         Ok(Some(name)) => name,
-        Ok(None) => return confirmation(actor, &headers, false, None),
+        Ok(None) => return confirmation(&app, actor, &headers, &path, false, None).await,
         Err(_) => return unavailable(),
     };
     let password = form.new_password1;
@@ -475,13 +683,16 @@ pub async fn accept(
         );
     if !valid {
         return confirmation(
+            &app,
             actor,
             &headers,
+            &path,
             true,
             Some(
                 "Enter matching passwords with at least 8 characters. Choose a password different from your username.",
             ),
-        );
+        )
+        .await;
     }
     let Ok(Ok(encoded)) =
         tokio::task::spawn_blocking(move || passwords::encode(password.as_bytes())).await
@@ -507,30 +718,77 @@ pub async fn accept(
     access::found(DONE)
 }
 
-fn confirmation(actor: Actor, headers: &HeaderMap, valid: bool, error: Option<&str>) -> Response {
-    let Ok(csrf) = html::page_csrf(headers) else {
-        return unavailable();
+fn password_fields(error: Option<&str>) -> Vec<Value> {
+    let field1 = context! {
+        label_tag => Value::from_safe_string(r#"<label for="id_new_password1">New password:</label>"#.into()),
+        input => r#"<input type="password" name="new_password1" autocomplete="new-password" class="form-control" required id="id_new_password1">"#,
+        errors => Vec::<&str>::new(),
+        checkbox => false,
     };
-    let response = html::render(
-        "staff_invite_confirm.html",
-        context! {
-            title => "Set Staff Password", nav => Navigation::new(actor, true), csrf, valid, error,
-        },
-        if error.is_some() {
-            StatusCode::UNPROCESSABLE_ENTITY
-        } else {
-            StatusCode::OK
-        },
-    );
-    html::form_response(response, headers, &csrf)
+    let attrs2 = if error.is_some() {
+        r#"class="form-control is-invalid" aria-invalid="true" aria-describedby="id_new_password2_error""#
+    } else {
+        r#"class="form-control""#
+    };
+    let field2 = context! {
+        label_tag => Value::from_safe_string(r#"<label for="id_new_password2">New password confirmation:</label>"#.into()),
+        input => format!(r#"<input type="password" name="new_password2" autocomplete="new-password" {attrs2} required id="id_new_password2">"#),
+        errors => error.into_iter().collect::<Vec<_>>(),
+        error_id => error.map(|_| "id_new_password2_error"),
+        checkbox => false,
+    };
+    vec![field1, field2]
 }
 
-pub async fn complete(Extension(actor): Extension<Actor>) -> Response {
-    html::render(
-        "staff_invite_confirm.html",
-        context! {
-            title => "Staff Password Set", nav => Navigation::new(actor, true), complete => true,
-        },
-        StatusCode::OK,
-    )
+async fn confirmation(
+    app: &App,
+    actor: Actor,
+    headers: &HeaderMap,
+    path: &str,
+    validlink: bool,
+    error: Option<&str>,
+) -> Response {
+    let result = async {
+        let mut db = app.db.begin().await?;
+        let shell = legacy_html::shell(&mut db, actor, path).await?;
+        db.commit().await?;
+        let Ok(csrf) = login::TemplateCsrf::new(headers) else {
+            return Ok(unavailable());
+        };
+        let visible_fields = password_fields(error);
+        let mut response = legacy_html::render(
+            "registration/staff_invite_confirm.html",
+            shell,
+            context! {
+                csrf_input => csrf.input(),
+                validlink,
+                form => context! { visible_fields },
+            },
+            if error.is_some() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::OK
+            },
+        );
+        csrf.set_cookie(&mut response, headers);
+        Ok::<_, sqlx::Error>(response)
+    }
+    .await;
+    result.unwrap_or_else(|_| unavailable())
+}
+
+pub async fn complete(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
+    let result = async {
+        let mut db = app.db.begin().await?;
+        let shell = legacy_html::shell(&mut db, actor, DONE).await?;
+        db.commit().await?;
+        Ok::<_, sqlx::Error>(legacy_html::render(
+            "registration/staff_invite_complete.html",
+            shell,
+            context! {},
+            StatusCode::OK,
+        ))
+    }
+    .await;
+    result.unwrap_or_else(|_| unavailable())
 }

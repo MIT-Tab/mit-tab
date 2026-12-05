@@ -16,10 +16,6 @@ static ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
     let mut env = Environment::new();
     for (name, source) in [
         (
-            "roster_log_admin.html",
-            include_str!("../templates/roster_log_admin.html"),
-        ),
-        (
             "tournament_maintenance.html",
             include_str!("../templates/tournament_maintenance.html"),
         ),
@@ -51,14 +47,6 @@ static ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
         (
             "board_pairing.html",
             include_str!("../templates/board_pairing.html"),
-        ),
-        (
-            "staff_invite.html",
-            include_str!("../templates/staff_invite.html"),
-        ),
-        (
-            "staff_invite_confirm.html",
-            include_str!("../templates/staff_invite_confirm.html"),
         ),
         (
             "staff_roster_delete.html",

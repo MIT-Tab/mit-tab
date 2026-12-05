@@ -5307,11 +5307,12 @@ def test_native_registration_delivers_confirmation_and_codes_via_ses():
 
 
 @pytest.mark.django_db(transaction=True)
-def test_native_staff_invites_and_legacy_password_links_are_single_use():
+def test_native_staff_invites_and_legacy_password_links_are_single_use(html_assets):
     from django.contrib.auth.tokens import default_token_generator
     from django.utils.encoding import force_bytes
     from django.utils.http import urlsafe_base64_encode
     from mittab.apps.tab.models import StaffInviteEmailLog
+    from mittab.libs.email_views import build_staff_invite_email
 
     tab = legacy_tab_session("staff-invite-tab")
     board = legacy_tab_session("staff-invite-board")
@@ -5331,6 +5332,7 @@ def test_native_staff_invites_and_legacy_password_links_are_single_use():
     assert prepared.returncode == 0, prepared.stderr
     deliveries = []
     with mock_registration_directory(deliveries) as fixture, rust_server(overrides={
+            **html_assets,
             "MITTAB_SCHOOL_DIRECTORY_URL": "",
             "AWS_SES_ACCESS_KEY_ID": "fixture-access",
             "AWS_SES_SECRET_ACCESS_KEY": "fixture-secret",
@@ -5369,27 +5371,58 @@ def test_native_staff_invites_and_legacy_password_links_are_single_use():
         assert StaffInviteEmailLog.objects.get().successful
         assert len(deliveries) == 1
         payload = deliveries[0]["Content"]["Simple"]["Body"]["Text"]["Data"]
-        native_path = re.search(r"https://tournament.example.test(/public/staff-invite/[^\s]+)", payload).group(1)
+        html_payload = deliveries[0]["Content"]["Simple"]["Body"]["Html"]["Data"]
+        invite_url = re.search(r"https://tournament\.example\.test/public/staff-invite/[^\s]+", payload).group(0)
+        expected_email = build_staff_invite_email("helper@example.test", "helper-example", invite_url)
+        assert deliveries[0]["Content"]["Simple"]["Subject"]["Data"] == expected_email.subject
+        assert payload == expected_email.text_body
+        assert html_payload == expected_email.html_body
+        native_path = re.search(r"https://tournament\.example\.test(/public/staff-invite/[^\s]+)", payload).group(1)
         status, headers, body = request(port, native_path)
-        assert status == 200 and headers["Referrer-Policy"] == "same-origin" and b"Confirm password" in body
+        assert status == 200 and headers["Referrer-Policy"] == "same-origin" and b"New password confirmation:" in body
+        anon_client = Client()
+        anon_client.cookies["csrftoken"] = load_cookies(headers)["csrftoken"].value
+        confirm_mask = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', body).group(1)[:32].decode()
+        with patch("django.middleware.csrf._get_new_csrf_string", return_value=confirm_mask):
+            django_confirm = anon_client.get(old_path, follow=True)
+        assert django_confirm.status_code == 200
+        assert_html_bytes(body, django_confirm.content)
         setup = {"new_password1": "fixture_staff_phrase_87#", "new_password2": "fixture_staff_phrase_87#"}
         assert post(native_path, {**setup, "new_password2": "different"})[0] == 422
         for path in (native_path, old_path):
             status, _, body = request(port, path)
-            assert status == 200 and b"Confirm password" in body
+            assert status == 200 and b"New password confirmation:" in body
             accepted = post(path, setup)
             assert accepted[0] == 302 and accepted[1]["Location"] == "/public/staff-invite/complete/"
-            assert b"already used" in request(port, path)[2]
+            expired_body = request(port, path)[2]
+            assert b"has already been used" in expired_body
+            assert_html_bytes(expired_body, Client().get(path).content)
             assert post(path, setup)[0] == 200
+        done_status, _, done_body = request(port, "/public/staff-invite/complete/")
+        assert done_status == 200
+        assert_html_bytes(done_body, Client().get("/public/staff-invite/complete/").content)
         user.refresh_from_db()
         older.refresh_from_db()
         assert user.check_password(setup["new_password1"]) and older.check_password(setup["new_password1"])
 
         TabSettings.set("start_tournament_wizard_completed", 1)
         assert post(start, new, tab, ajax=True)[0] == 400
-        assert request(port, invite, cookie=tab)[0] == 200
+        inv_status, inv_headers, inv_body = request(port, invite, cookie=tab)
+        assert inv_status == 200
+        tab_client = Client()
+        tab_client.cookies["sessionid"] = tab
+        tab_client.cookies["csrftoken"] = load_cookies(inv_headers)["csrftoken"].value
+        inv_mask = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', inv_body).group(1)[:32].decode()
+        with patch("django.middleware.csrf._get_new_csrf_string", return_value=inv_mask):
+            django_invite = tab_client.get(invite)
+        assert django_invite.status_code == 200
+        assert_html_bytes(inv_body, django_invite.content)
         stand_alone = {"email": "assistant@example.test", "username": "example-assistant", "permission_preset": "tab_assistant"}
-        assert post(invite, stand_alone, tab)[1]["Location"] == f"{invite}?sent=true"
+        sent_invite = post(invite, stand_alone, tab)
+        assert sent_invite[0] == 302 and sent_invite[1]["Location"] == invite
+        notice = load_cookies(sent_invite[1])["mittab_roster_notice"].value
+        after_invite = request(port, invite, extra_headers={"Cookie": f"sessionid={tab}; mittab_roster_notice={notice}"})[2]
+        assert b"Sent staff invite to assistant@example.test." in after_invite
         assert get_user_model().objects.get(username="example-assistant").groups.filter(name="MIT-TAB: Tab assistant").exists()
         assert len(deliveries) == 2
 
@@ -8408,13 +8441,13 @@ def test_native_raw_archive_matches_legacy_xml_and_is_staff_only():
 
 
 @pytest.mark.django_db(transaction=True)
-def test_native_roster_log_management_uses_fixed_est_permissions_and_privacy():
+def test_native_roster_log_management_uses_fixed_est_permissions_and_privacy(html_assets):
     from django.contrib.auth.models import Permission
 
     staff = legacy_tab_session("log-admin")
     board = legacy_tab_session("log-board")
     get_user_model().objects.get(username="log-board").groups.add(Group.objects.create(name="APDA Board"))
-    editor = get_user_model().objects.create_user("log-editor", password="fixture-editor-password", is_staff=True)
+    editor = get_user_model().objects.create_user("log-editor", password="fixture-editor-password", is_staff=False)
     editor.user_permissions.add(Permission.objects.get(codename="change_publicrosterchange"))
     editor_client = Client()
     editor_client.force_login(editor, backend="mittab.apps.tab.auth_backends.TabAuthenticationBackend")
@@ -8433,14 +8466,31 @@ def test_native_roster_log_management_uses_fixed_est_permissions_and_privacy():
     ])
     base = "/setup/public-change-log/"
     uri = f"{base}{entry.id}/"
-    with rust_server() as port:
+    with rust_server(overrides=html_assets) as port:
         status, _, body = request(port, f"{base}?kind=judges&page=2", cookie=staff)
         assert status == 200 and b"Page 2 of 2" in body and b"Edited public label" not in body
+        staff_client = Client()
+        staff_client.cookies["sessionid"] = staff
+        assert_html_bytes(body, staff_client.get(f"{base}?kind=judges&page=2").content)
         assert request(port, base, cookie=board)[1]["Location"] == "/403/"
         assert request(port, uri, cookie=board)[1]["Location"] == "/403/"
         status, headers, body = request(port, uri, cookie=editor_session)
-        assert status == 200 and b"Edited public label" in body and b"Delete Entry" not in body
+        assert status == 200 and b"Edited public label" in body and b"Delete this entry" not in body
         csrf = load_cookies(headers)["csrftoken"].value
+        editor_client.cookies["csrftoken"] = csrf
+        mask = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', body).group(1)[:32].decode()
+        with patch("django.middleware.csrf._get_new_csrf_string", return_value=mask):
+            django_edit = editor_client.get(uri)
+        assert django_edit.status_code == 200
+        assert_html_bytes(body, django_edit.content)
+        staff_status, staff_headers, staff_edit_body = request(port, uri, cookie=staff)
+        assert staff_status == 200 and b"Delete this entry" in staff_edit_body
+        staff_client.cookies["csrftoken"] = load_cookies(staff_headers)["csrftoken"].value
+        staff_mask = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', staff_edit_body).group(1)[:32].decode()
+        with patch("django.middleware.csrf._get_new_csrf_string", return_value=staff_mask):
+            django_staff_edit = staff_client.get(uri)
+        assert django_staff_edit.status_code == 200
+        assert_html_bytes(staff_edit_body, django_staff_edit.content)
 
         def post(session, **fields):
             return request(port, uri, method="POST", extra_headers={"Cookie": f"sessionid={session}; csrftoken={csrf}"},

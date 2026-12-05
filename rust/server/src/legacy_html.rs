@@ -708,6 +708,30 @@ static TEMPLATE_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
             "rankings/_toggle_switch.html",
             include_str!("../../../mittab/templates/rankings/_toggle_switch.html"),
         ),
+        (
+            "tab/roster_log.html",
+            include_str!("../../../mittab/templates/tab/roster_log.html"),
+        ),
+        (
+            "tab/edit_roster_log.html",
+            include_str!("../../../mittab/templates/tab/edit_roster_log.html"),
+        ),
+        (
+            "tab/invite_staff.html",
+            include_str!("../../../mittab/templates/tab/invite_staff.html"),
+        ),
+        (
+            "emails/staff_invite.html",
+            include_str!("../../../mittab/templates/emails/staff_invite.html"),
+        ),
+        (
+            "registration/staff_invite_confirm.html",
+            include_str!("../../../mittab/templates/registration/staff_invite_confirm.html"),
+        ),
+        (
+            "registration/staff_invite_complete.html",
+            include_str!("../../../mittab/templates/registration/staff_invite_complete.html"),
+        ),
     ] {
         env.add_template_owned(name, translate(name, template))
             .expect("valid legacy template");
@@ -864,6 +888,9 @@ fn translate(name: &str, source: &str) -> String {
                 output.push_str("{{ row.registration.url }}");
             }
             ["url", "'edit_motion'", "motion.pk"] => output.push_str("/motions/{{ motion.id }}/edit/"),
+            ["url", "'edit_roster_log'", "entry.pk"] => {
+                output.push_str("/setup/public-change-log/{{ entry.pk }}/");
+            }
             ["url", "'toggle_motion_published'", "motion.pk"] => output.push_str("/motions/{{ motion.id }}/toggle-published/"),
             ["url", "'delete_motion'", "motion.pk"] => output.push_str("/motions/{{ motion.id }}/delete/"),
             ["return_to_input"] if name == "common/data_entry_multiple.html" => output.push_str(
@@ -1119,6 +1146,10 @@ fn translate(name: &str, source: &str) -> String {
         "rankings/_toggle_switch.html" => {
             translated.replace("switch_id|default:name", "switch_id|django_default(name)")
         }
+        "tab/roster_log.html" => translated.replace(
+            "{% for entry in page %}",
+            "{% for entry in page.entries %}",
+        ),
         "ballots/previous_ballots.html" => translated
             .replace("row.round.round_number", "row.number")
             .replace("row.round.gov_team.display", "row.government")

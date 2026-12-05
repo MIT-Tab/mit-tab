@@ -49,44 +49,9 @@ impl Email {
         })
     }
 
-    pub fn simple(to_address: String, subject: String, text_body: String) -> Self {
-        let html_body = Some(format!(
-            "<div style=\"white-space:pre-wrap;font-family:system-ui,sans-serif\">{}</div>",
-            escape(&text_body)
-        ));
-        Self {
-            to_address,
-            subject,
-            text_body,
-            html_body,
-            reply_to: None,
-            from_address: None,
-        }
-    }
-
-    pub fn with_link(mut self, url: &str, label: &str) -> Self {
-        if let Some(html) = &mut self.html_body {
-            html.push_str(&format!(
-                "<p><a href=\"{}\">{}</a></p>",
-                escape(url),
-                escape(label)
-            ));
-        }
-        self
-    }
-
     pub fn snapshot(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
     }
-}
-
-fn escape(content: &str) -> String {
-    content
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 pub struct Mailer {
