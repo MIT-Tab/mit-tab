@@ -33,7 +33,7 @@ pub async fn serve(config: Config, db: MySqlPool) -> Result<(), &'static str> {
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| "Could not bind the MIT-Tab HTTP listener")?;
-    crate::render::legacy_html::warm_templates();
+    crate::render::legacy_html::warm_public_shell();
     let cache_revalidate_ms = std::env::var("MITTAB_PUBLIC_CACHE_REVALIDATE_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())

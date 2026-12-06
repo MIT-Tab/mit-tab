@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
 };
-use sqlx::{AssertSqlSafe, MySqlConnection, Row};
+use sqlx::{AssertSqlSafe, MySql, MySqlConnection, Row, pool::PoolConnection};
 use tokio::sync::watch;
 
 use crate::{App, auth::legacy_session::Actor, unavailable};
@@ -88,6 +88,74 @@ const ROSTER_LOG: Dependency = (
 );
 const RANKING_GROUPS: Dependency = ("tab_rankinggroup", "id, name");
 const ROUND_JUDGES: Dependency = ("tab_round_judges", "id, round_id, judge_id");
+
+// Injective row digests using length-prefixed CONCAT_WS fields (NULL -> -1),
+// avoiding JSON_ARRAY DOM and HEX() string-doubling allocations on hot tables.
+fn fast_table_version(table: &str, columns: &str) -> Option<&'static str> {
+    match (table, columns) {
+        ("tab_tabsettings", "id, `key`, value, value_string") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, COALESCE(OCTET_LENGTH(`key`), -1), COALESCE(`key`, ''), COALESCE(value, '~'), COALESCE(OCTET_LENGTH(value_string), -1), COALESCE(value_string, ''))))) FROM tab_tabsettings)",
+        ),
+        (
+            "tab_publicdisplaysetting",
+            "id, slug, display_type, is_enabled, include_speaks, include_ranks, max_visible, round_number",
+        ) => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, COALESCE(OCTET_LENGTH(slug), -1), COALESCE(slug, ''), COALESCE(OCTET_LENGTH(display_type), -1), COALESCE(display_type, ''), is_enabled, include_speaks, include_ranks, COALESCE(max_visible, '~'), COALESCE(round_number, '~'))))) FROM tab_publicdisplaysetting)",
+        ),
+        (
+            "tab_team",
+            "id, name, seed, checked_in, school_id, hybrid_school_id, tiebreaker, ranking_public",
+        ) => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, COALESCE(OCTET_LENGTH(name), -1), COALESCE(name, ''), seed, checked_in, school_id, COALESCE(hybrid_school_id, '~'), tiebreaker, ranking_public)))) FROM tab_team)",
+        ),
+        ("tab_team_debaters", "id, team_id, debater_id") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, team_id, debater_id)))) FROM tab_team_debaters)",
+        ),
+        ("tab_debater", "id, name, novice_status, tiebreaker") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, COALESCE(OCTET_LENGTH(name), -1), COALESCE(name, ''), novice_status, tiebreaker)))) FROM tab_debater)",
+        ),
+        (
+            "tab_round",
+            "id, round_number, victor, pullup, gov_team_id, opp_team_id, room_id, chair_id",
+        ) => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, round_number, victor, pullup, gov_team_id, opp_team_id, COALESCE(room_id, '~'), COALESCE(chair_id, '~'))))) FROM tab_round)",
+        ),
+        (
+            "tab_outround",
+            "id, num_teams, type_of_round, victor, chair_id, gov_team_id, opp_team_id, room_id, sidelock, choice",
+        ) => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, num_teams, type_of_round, victor, COALESCE(chair_id, '~'), gov_team_id, opp_team_id, COALESCE(room_id, '~'), sidelock, choice)))) FROM tab_outround)",
+        ),
+        (
+            "tab_outround",
+            "id, num_teams, type_of_round, chair_id, gov_team_id, opp_team_id, room_id, sidelock, choice",
+        ) => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, num_teams, type_of_round, COALESCE(chair_id, '~'), gov_team_id, opp_team_id, COALESCE(room_id, '~'), sidelock, choice)))) FROM tab_outround)",
+        ),
+        ("tab_bye", "id, bye_team_id, round_number") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, bye_team_id, round_number)))) FROM tab_bye)",
+        ),
+        ("tab_noshow", "id, no_show_team_id, round_number") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, no_show_team_id, round_number)))) FROM tab_noshow)",
+        ),
+        ("tab_judge", "id, name") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, COALESCE(OCTET_LENGTH(name), -1), COALESCE(name, ''))))) FROM tab_judge)",
+        ),
+        ("tab_room", "id, name") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, COALESCE(OCTET_LENGTH(name), -1), COALESCE(name, ''))))) FROM tab_room)",
+        ),
+        ("tab_round_judges", "id, round_id, judge_id") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, round_id, judge_id)))) FROM tab_round_judges)",
+        ),
+        ("tab_outround_judges", "id, outround_id, judge_id") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, outround_id, judge_id)))) FROM tab_outround_judges)",
+        ),
+        ("tab_breakingteam", "id, team_id, seed, type_of_team") => Some(
+            "(SELECT BIT_XOR(UNHEX(MD5(CONCAT_WS(':', id, team_id, seed, type_of_team)))) FROM tab_breakingteam)",
+        ),
+        _ => None,
+    }
+}
 
 impl Page {
     fn dependencies(self) -> &'static [Dependency] {
@@ -275,7 +343,7 @@ impl Page {
         })
     }
 
-    async fn version(self, db: &mut MySqlConnection) -> Result<Vec<u8>, sqlx::Error> {
+    fn version_sql(self) -> String {
         // Each input contributes a fixed-width digest. Including primary keys
         // keeps distinct rows distinct even when all their display values match.
         // Static table/column identifiers let us use raw_sql (text protocol),
@@ -293,6 +361,8 @@ impl Page {
         for &(table, columns) in self.dependencies() {
             if table == SCORES.0 {
                 push_input(&mut sql, &mut first, SCORE_VERSION);
+            } else if let Some(fast_expr) = fast_table_version(table, columns) {
+                push_input(&mut sql, &mut first, fast_expr);
             } else {
                 if !first {
                     sql.push_str(", ");
@@ -362,6 +432,11 @@ impl Page {
             );
         }
         sql.push(')');
+        sql
+    }
+
+    async fn version(self, db: &mut MySqlConnection) -> Result<Vec<u8>, sqlx::Error> {
+        let sql = self.version_sql();
         let row = sqlx::raw_sql(AssertSqlSafe(sql))
             .fetch_one(&mut *db)
             .await?;
@@ -786,6 +861,123 @@ impl PublicCache {
     }
 }
 
+pub async fn render_batched(
+    app: &App,
+    actor: Actor,
+    page: Page,
+    load: impl for<'db> AsyncFnOnce(
+        &'db mut MySqlConnection,
+        Option<&str>,
+    ) -> Result<(Option<Vec<u8>>, Response), sqlx::Error>,
+) -> Response {
+    render_batched_response(app, actor, page, load)
+        .await
+        .unwrap_or_else(|error| {
+            crate::http::support::log_internal_error("public_cache::render_batched", &error);
+            unavailable()
+        })
+}
+
+/// Ensures a pooled connection used for a raw `START TRANSACTION READ ONLY ... COMMIT`
+/// batch is closed rather than returned to the pool if the batch fails or is cancelled
+/// before `COMMIT` completes.
+struct ReadOnlyConnGuard(Option<PoolConnection<MySql>>);
+
+impl ReadOnlyConnGuard {
+    fn conn(&mut self) -> &mut MySqlConnection {
+        self.0.as_mut().expect("connection present")
+    }
+
+    fn disarm(mut self) {
+        let _ = self.0.take();
+    }
+}
+
+impl Drop for ReadOnlyConnGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            tokio::spawn(async move {
+                let _ = conn.close().await;
+            });
+        }
+    }
+}
+
+async fn render_batched_response(
+    app: &App,
+    actor: Actor,
+    page: Page,
+    load: impl for<'db> AsyncFnOnce(
+        &'db mut MySqlConnection,
+        Option<&str>,
+    ) -> Result<(Option<Vec<u8>>, Response), sqlx::Error>,
+) -> Result<Response, sqlx::Error> {
+    let cache_key = app
+        .cache_public_pages
+        .then(|| Audience::for_actor(actor))
+        .flatten()
+        .filter(|audience| !page.has_role_navigation() || *audience != Audience::SignedIn)
+        .map(|audience| Key {
+            page,
+            audience,
+            source: None,
+        });
+
+    let mut refresh = None;
+    let mut render_guard = None;
+    if let Some(key) = &cache_key {
+        let mut waited_for_leader = false;
+        loop {
+            if let Some(response) = app.public_cache.get_within_revalidate_window(
+                key,
+                Instant::now(),
+                app.cache_revalidate_window,
+            ) {
+                return Ok(response);
+            }
+            if app.public_cache.has_entry(key)
+                && let Some((version, verified_at)) = load_coalesced_version(app, page).await
+            {
+                match app.public_cache.get(key, &version, verified_at) {
+                    Lookup::Hit(response) => return Ok(response),
+                    Lookup::Refresh(guard) => {
+                        refresh = Some(guard);
+                        break;
+                    }
+                    Lookup::Miss => {}
+                }
+            }
+            match app.public_cache.begin_render_flight(key) {
+                Flight::Leader(guard) => {
+                    render_guard = Some(guard);
+                    break;
+                }
+                Flight::Wait(rx) => {
+                    wait_for_flight(rx).await;
+                    if waited_for_leader {
+                        break;
+                    }
+                    waited_for_leader = true;
+                }
+            }
+        }
+    }
+
+    let _render_guard = render_guard;
+    let _refresh = refresh;
+    let generation = cache_key
+        .as_ref()
+        .and_then(|key| app.public_cache.generation(key.page));
+    let version_sql = cache_key.as_ref().map(|_| page.version_sql());
+    let mut guard = ReadOnlyConnGuard(Some(app.db.acquire().await?));
+    let (version, response) = load(guard.conn(), version_sql.as_deref()).await?;
+    guard.disarm();
+    let (Some(key), Some(version), Some(generation)) = (cache_key, version, generation) else {
+        return Ok(response);
+    };
+    store_response(app, page, key, version, generation, response).await
+}
+
 pub async fn render(
     app: &App,
     actor: Actor,
@@ -973,6 +1165,17 @@ async fn render_response(
     let (Some(key), Some(version), Some(generation)) = (cache_key, version, generation) else {
         return Ok(response);
     };
+    store_response(app, page, key, version, generation, response).await
+}
+
+async fn store_response(
+    app: &App,
+    page: Page,
+    key: Key,
+    version: Vec<u8>,
+    generation: (u64, u64),
+    response: Response,
+) -> Result<Response, sqlx::Error> {
     let public_redirect = page != Page::TabCards
         && response.status() == StatusCode::FOUND
         && response

@@ -68,6 +68,10 @@ static WEBPACK: LazyLock<WebpackManifest> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
+pub(crate) fn warm_webpack() {
+    let _ = &*WEBPACK;
+}
+
 #[derive(Serialize)]
 struct Asset {
     href: String,

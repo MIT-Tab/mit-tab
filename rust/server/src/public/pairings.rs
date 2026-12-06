@@ -46,9 +46,12 @@ struct Judge {
 }
 
 pub async fn current(State(app): State<App>, Extension(actor): Extension<Actor>) -> Response {
-    public_cache::render(&app, actor, Page::Pairings(None), async |db| {
-        pairings(db, actor, None).await
-    })
+    public_cache::render_batched(
+        &app,
+        actor,
+        Page::Pairings(None),
+        async |db, version_sql| pairings(db, actor, None, version_sql).await,
+    )
     .await
 }
 
@@ -62,9 +65,12 @@ pub async fn previous(
         && raw.bytes().all(|digit| digit.is_ascii_digit())
         && let Ok(round) = raw.parse::<i32>()
     {
-        return public_cache::render(&app, actor, Page::Pairings(Some(round)), async |db| {
-            pairings(db, actor, Some(round)).await
-        })
+        return public_cache::render_batched(
+            &app,
+            actor,
+            Page::Pairings(Some(round)),
+            async |db, version_sql| pairings(db, actor, Some(round), version_sql).await,
+        )
         .await;
     }
 
@@ -96,41 +102,138 @@ async fn pairings(
     db: &mut MySqlConnection,
     actor: Actor,
     selected: Option<i32>,
-) -> Result<Response, sqlx::Error> {
-    // Load display settings + shell settings + shell flags (including has_inrounds) in 1 round-trip.
-    const PRELUDE_SQL: &str = "
-        SELECT `key`, value, value_string FROM tab_tabsettings
-        WHERE `key` IN (
-            'cur_round','pairing_released','debaters_public','var_teams_visible','nov_teams_visible',
-            'theme_color','judges_public','teams_public','motions_enabled',
-            'publish_tab_cards_with_first_outround'
-        ) ORDER BY id;
-        SELECT EXISTS(SELECT 1 FROM tab_round),
-          COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 0), -1),
-          COALESCE((SELECT MAX(num_teams) FROM tab_outround WHERE type_of_round = 1), -1),
-          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug = 'team' AND display_type = 'ranking' AND is_enabled = TRUE),
-          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE slug IN ('varsity','novice') AND display_type = 'ranking' AND is_enabled = TRUE),
-          EXISTS(SELECT 1 FROM tab_publicdisplaysetting WHERE display_type = 'ballot' AND is_enabled = TRUE);
-    ";
+    version_sql: Option<&str>,
+) -> Result<(Option<Vec<u8>>, Response), sqlx::Error> {
+    // Execute START TRANSACTION READ ONLY, optional cache version digest, all
+    // flat table scans (no subqueries or joins), and COMMIT in ONE MySQL round-trip.
+    let version_stmt = version_sql
+        .map(|sql| format!("{sql};\n         "))
+        .unwrap_or_default();
+    let batch_sql = format!(
+        "START TRANSACTION READ ONLY;
+         {version_stmt}SELECT `key`, value, value_string FROM tab_tabsettings
+         WHERE `key` IN (
+             'cur_round','pairing_released','debaters_public','var_teams_visible','nov_teams_visible',
+             'theme_color','judges_public','teams_public','motions_enabled',
+             'publish_tab_cards_with_first_outround'
+         ) ORDER BY id;
+         SELECT COALESCE(MAX(CASE WHEN type_of_round = 0 THEN num_teams END), -1),
+                COALESCE(MAX(CASE WHEN type_of_round = 1 THEN num_teams END), -1)
+         FROM tab_outround;
+         SELECT slug, display_type FROM tab_publicdisplaysetting WHERE is_enabled = TRUE;
+         SELECT id, name, checked_in FROM tab_team ORDER BY id;
+         SELECT id, name FROM tab_debater ORDER BY name, id;
+         SELECT team_id, debater_id FROM tab_team_debaters;
+         SELECT id, round_number, gov_team_id, opp_team_id, room_id, chair_id FROM tab_round;
+         SELECT round_id, judge_id FROM tab_round_judges;
+         SELECT id, name FROM tab_judge ORDER BY name, id;
+         SELECT id, name FROM tab_room;
+         SELECT round_number, bye_team_id FROM tab_bye ORDER BY id;
+         COMMIT;"
+    );
+
+    let base = if version_sql.is_some() {
+        2usize
+    } else {
+        1usize
+    };
+    let expected_end = base + 12;
+    let mut version: Option<Vec<u8>> = None;
     let mut setting_rows = Vec::with_capacity(12);
-    let mut shell_flags: Option<legacy_html::ShellFlags> = None;
+    let mut max_outrounds: (i32, i32) = (-1, -1);
+    let mut disp_teams = false;
+    let mut disp_speakers = false;
+    let mut disp_ballots = false;
+    let mut teams: HashMap<i32, Team> = HashMap::with_capacity(200);
+    let mut checked: Vec<i32> = Vec::with_capacity(200);
+    let mut debater_names: HashMap<i32, (usize, String)> = HashMap::with_capacity(400);
+    let mut team_debaters: Vec<(i32, i32)> = Vec::with_capacity(400);
+    type RawRoundRow = (i32, i32, i32, i32, Option<i32>, Option<i32>);
+    type PairRow = (i32, i32, i32, Option<i32>, Option<i32>);
+    let mut all_rounds: Vec<RawRoundRow> = Vec::with_capacity(400);
+    let mut round_judge_links: Vec<(i32, i32)> = Vec::with_capacity(600);
+    let mut judge_names: HashMap<i32, (usize, String)> = HashMap::with_capacity(160);
+    let mut room_names: HashMap<i32, String> = HashMap::with_capacity(160);
+    let mut all_byes: Vec<(i32, i32)> = Vec::new();
+
     {
-        let mut stream = sqlx::raw_sql(PRELUDE_SQL).fetch_many(&mut *db);
+        let mut stream = sqlx::raw_sql(AssertSqlSafe(batch_sql)).fetch_many(&mut *db);
         let mut set = 0usize;
         while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             let Either::Right(row) = item? else {
                 set += 1;
                 continue;
             };
-            match set {
-                0 => setting_rows.push(FromRow::from_row(&row)?),
-                1 => shell_flags = Some(FromRow::from_row(&row)?),
+            if version_sql.is_some() && set == 1 {
+                version = row.try_get(0)?;
+                continue;
+            }
+            match set.checked_sub(base) {
+                Some(0) => setting_rows.push(FromRow::from_row(&row)?),
+                Some(1) => max_outrounds = FromRow::from_row(&row)?,
+                Some(2) => {
+                    let (slug, display_type): (String, String) = FromRow::from_row(&row)?;
+                    if display_type == "ranking" {
+                        if slug == "team" {
+                            disp_teams = true;
+                        } else if slug == "varsity" || slug == "novice" {
+                            disp_speakers = true;
+                        }
+                    } else if display_type == "ballot" {
+                        disp_ballots = true;
+                    }
+                }
+                Some(3) => {
+                    let (id, name, is_checked): (i32, String, bool) = FromRow::from_row(&row)?;
+                    if is_checked {
+                        checked.push(id);
+                    }
+                    teams.insert(
+                        id,
+                        Team {
+                            id,
+                            name,
+                            debaters: String::new(),
+                        },
+                    );
+                }
+                Some(4) => {
+                    let (id, name): (i32, String) = FromRow::from_row(&row)?;
+                    let rank = debater_names.len();
+                    debater_names.insert(id, (rank, name));
+                }
+                Some(5) => team_debaters.push(FromRow::from_row(&row)?),
+                Some(6) => all_rounds.push(FromRow::from_row(&row)?),
+                Some(7) => round_judge_links.push(FromRow::from_row(&row)?),
+                Some(8) => {
+                    let (id, name): (i32, String) = FromRow::from_row(&row)?;
+                    let rank = judge_names.len();
+                    judge_names.insert(id, (rank, name));
+                }
+                Some(9) => {
+                    let (id, name): (i32, String) = FromRow::from_row(&row)?;
+                    room_names.insert(id, name);
+                }
+                Some(10) => all_byes.push(FromRow::from_row(&row)?),
                 _ => {}
             }
         }
+        if set != expected_end {
+            return Err(sqlx::Error::Protocol(
+                "Incomplete pairings read-only transaction batch".into(),
+            ));
+        }
     }
+
     let settings = Settings::from_rows(setting_rows);
-    let shell_flags = shell_flags.unwrap_or((false, -1, -1, false, false, false));
+    let shell_flags: legacy_html::ShellFlags = (
+        !all_rounds.is_empty(),
+        max_outrounds.0,
+        max_outrounds.1,
+        disp_teams,
+        disp_speakers,
+        disp_ballots,
+    );
     let current = settings.integer("cur_round", 1).saturating_sub(1);
     let round = selected.unwrap_or(current);
     let path = selected.map_or("/public/pairings/".into(), |round| {
@@ -138,103 +241,98 @@ async fn pairings(
     });
     if selected.is_some() && (round < 1 || round >= current) {
         let shell = legacy_html::shell_from_parts(db, actor, &path, &settings, shell_flags).await?;
-        return Ok(legacy_html::render(
-            "common/404.html",
-            shell,
-            context! {},
-            StatusCode::NOT_FOUND,
+        return Ok((
+            version,
+            legacy_html::render("common/404.html", shell, context! {}, StatusCode::NOT_FOUND),
         ));
     }
     if selected.is_none() && !shell_flags.0 {
-        return Ok(access::found("/public/access-error/"));
+        return Ok((version, access::found("/public/access-error/")));
     }
+
     let published = selected.is_some() || settings.integer("pairing_released", 0) == 1;
     let members_public = settings.flag("debaters_public", true);
     let var_vis = settings.integer("var_teams_visible", 256);
     let nov_vis = settings.integer("nov_teams_visible", 256);
     let nav_var = shell_flags.1 >= 0 && shell_flags.1 >= var_vis;
     let nav_nov = shell_flags.2 >= 0 && shell_flags.2 >= nov_vis;
-    let (team_count, byes, unpaired, rows, teams, nav_numbers) = if published {
-        let debater_query = if members_public {
-            "SELECT m.team_id, d.name FROM tab_team_debaters m \
-             JOIN tab_debater d ON d.id = m.debater_id ORDER BY m.team_id, d.name;"
-        } else {
-            "SELECT 0, '' WHERE 0;"
-        };
-        let batch_sql = format!(
-            "SELECT id, name FROM tab_team;
-             {debater_query}
-             SELECT r.id, j.name, COALESCE(j.id = r.chair_id, 0)
-                 FROM tab_round r JOIN tab_round_judges m ON m.round_id = r.id
-                 JOIN tab_judge j ON j.id = m.judge_id
-                 WHERE r.round_number = {round} ORDER BY r.id, j.name;
-             SELECT STRAIGHT_JOIN r.id, r.gov_team_id, r.opp_team_id, government.name, room.name
-                 FROM tab_round r JOIN tab_team government ON government.id = r.gov_team_id
-                 LEFT JOIN tab_room room ON room.id = r.room_id
-                 WHERE r.round_number = {round} ORDER BY r.id;
-             SELECT bye_team_id FROM tab_bye WHERE round_number = {round} ORDER BY id;
-             SELECT id FROM tab_team WHERE checked_in = TRUE ORDER BY id;
-             SELECT DISTINCT round_number FROM tab_round WHERE round_number <= {current} ORDER BY round_number;"
-        );
-        let mut teams: HashMap<i32, Team> = HashMap::with_capacity(200);
-        let mut judges_by_round: HashMap<i32, Vec<Judge>> = HashMap::with_capacity(100);
-        let mut pair_rows: Vec<(i32, i32, i32, String, Option<String>)> = Vec::with_capacity(100);
-        let mut byes: Vec<i32> = Vec::new();
-        let mut checked: Vec<i32> = Vec::with_capacity(200);
-        let mut nav_numbers: Vec<i32> = Vec::with_capacity(8);
 
-        {
-            let mut stream = sqlx::raw_sql(AssertSqlSafe(batch_sql)).fetch_many(&mut *db);
-            let mut set = 0usize;
-            while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                let Either::Right(row) = item? else {
-                    set += 1;
-                    continue;
-                };
-                match set {
-                    0 => {
-                        let (id, name): (i32, String) = FromRow::from_row(&row)?;
-                        teams.insert(
-                            id,
-                            Team {
-                                id,
-                                name,
-                                debaters: String::new(),
-                            },
-                        );
+    let mut nav_numbers: Vec<i32> = Vec::with_capacity(8);
+    let mut pair_rows: Vec<PairRow> = Vec::with_capacity(100);
+    for (id, round_number, gov, opp, room_id, chair_id) in all_rounds {
+        if round_number <= current && !nav_numbers.contains(&round_number) {
+            nav_numbers.push(round_number);
+        }
+        if round_number == round {
+            pair_rows.push((id, gov, opp, room_id, chair_id));
+        }
+    }
+    nav_numbers.sort_unstable();
+    let byes: Vec<i32> = all_byes
+        .into_iter()
+        .filter_map(|(r, team_id)| (r == round).then_some(team_id))
+        .collect();
+    let team_count = (pair_rows.len() * 2 + byes.len()) as i64;
+
+    let (pairing_rows_html, bye_teams, error_teams) = if published {
+        if members_public {
+            let mut debater_rows: Vec<(i32, usize, &str)> = Vec::with_capacity(team_debaters.len());
+            for &(team_id, debater_id) in &team_debaters {
+                if let Some((rank, name)) = debater_names.get(&debater_id) {
+                    debater_rows.push((team_id, *rank, name.as_str()));
+                }
+            }
+            debater_rows.sort_unstable_by_key(|&(team_id, rank, _)| (team_id, rank));
+            for (id, _, name) in debater_rows {
+                if let Some(team) = teams.get_mut(&id) {
+                    if !team.debaters.is_empty() {
+                        team.debaters.push_str(", ");
                     }
-                    1 => {
-                        let (id, name): (i32, String) = FromRow::from_row(&row)?;
-                        if let Some(team) = teams.get_mut(&id) {
-                            if !team.debaters.is_empty() {
-                                team.debaters.push_str(", ");
-                            }
-                            team.debaters.push_str(&name);
-                        }
-                    }
-                    2 => {
-                        let (id, name, chair): (i32, String, i64) = FromRow::from_row(&row)?;
-                        judges_by_round.entry(id).or_default().push(Judge {
-                            name,
-                            is_chair: chair != 0,
-                        });
-                    }
-                    3 => pair_rows.push(FromRow::from_row(&row)?),
-                    4 => byes.push(row.try_get(0)?),
-                    5 => checked.push(row.try_get(0)?),
-                    6 => nav_numbers.push(row.try_get(0)?),
-                    _ => {}
+                    team.debaters.push_str(name);
                 }
             }
         }
-        pair_rows.sort_by(|left, right| left.3.cmp(&right.3));
+        let round_chairs: HashMap<i32, Option<i32>> = pair_rows
+            .iter()
+            .map(|&(id, _, _, _, chair_id)| (id, chair_id))
+            .collect();
+        let mut judges_by_round: HashMap<i32, Vec<(usize, Judge)>> =
+            HashMap::with_capacity(pair_rows.len());
+        for (round_id, judge_id) in round_judge_links {
+            if let Some(&chair_id) = round_chairs.get(&round_id)
+                && let Some((rank, name)) = judge_names.get(&judge_id)
+            {
+                judges_by_round.entry(round_id).or_default().push((
+                    *rank,
+                    Judge {
+                        name: name.clone(),
+                        is_chair: chair_id == Some(judge_id),
+                    },
+                ));
+            }
+        }
+        for judges in judges_by_round.values_mut() {
+            if judges.len() > 1 {
+                judges.sort_unstable_by_key(|&(rank, _)| rank);
+            }
+        }
+        pair_rows.sort_by(|left, right| {
+            let left_name = teams.get(&left.1).map_or("", |t| t.name.as_str());
+            let right_name = teams.get(&right.1).map_or("", |t| t.name.as_str());
+            left_name.cmp(right_name).then_with(|| left.0.cmp(&right.0))
+        });
         let rows: Vec<Assignment> = pair_rows
             .into_iter()
-            .map(|(id, government, opposition, _, room)| Assignment {
+            .map(|(id, government, opposition, room_id, _)| Assignment {
                 government,
                 opposition,
-                room,
-                judges: judges_by_round.remove(&id).unwrap_or_default(),
+                room: room_id.and_then(|rid| room_names.get(&rid).cloned()),
+                judges: judges_by_round
+                    .remove(&id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, judge)| judge)
+                    .collect(),
             })
             .collect();
         let mut paired: HashSet<i32> = HashSet::with_capacity(rows.len() * 2 + byes.len());
@@ -247,47 +345,13 @@ async fn pairings(
             .into_iter()
             .filter(|id| !paired.contains(id))
             .collect();
-        (
-            (rows.len() * 2 + byes.len()) as i64,
-            byes,
-            unpaired,
-            rows,
-            teams,
-            nav_numbers,
-        )
+        let rows_html = render_pairing_rows_html(&rows, &teams, members_public);
+        let bye_teams: Vec<&Team> = byes.iter().filter_map(|id| teams.get(id)).collect();
+        let error_teams: Vec<&Team> = unpaired.iter().filter_map(|id| teams.get(id)).collect();
+        (Some(rows_html), bye_teams, error_teams)
     } else {
-        let size = sqlx::query_scalar::<_, i64>(
-            "SELECT 2 * (SELECT COUNT(*) FROM tab_round WHERE round_number = ?)
-                   + (SELECT COUNT(*) FROM tab_bye WHERE round_number = ?)",
-        )
-        .bind(round)
-        .bind(round)
-        .fetch_one(&mut *db)
-        .await?;
-        let numbers = sqlx::query_scalar::<_, i32>(
-            "SELECT DISTINCT round_number FROM tab_round WHERE round_number <= ? ORDER BY round_number",
-        )
-        .bind(current)
-        .fetch_all(&mut *db)
-        .await?;
-        (
-            size,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            numbers,
-        )
+        (None, Vec::new(), Vec::new())
     };
-    let round_pairing: Vec<_> = rows
-        .into_iter()
-        .map(|row| {
-            context! {
-                gov_team => &teams[&row.government], opp_team => &teams[&row.opposition],
-                room => context! { name => row.room }, judges => row.judges,
-            }
-        })
-        .collect();
     let shell = legacy_html::shell_from_parts(db, actor, &path, &settings, shell_flags).await?;
     let navigation = context! {
         pairing_round_numbers => nav_numbers,
@@ -295,18 +359,88 @@ async fn pairings(
         varsity_outrounds_available => nav_var,
         novice_outrounds_available => nav_nov,
     };
-    Ok(legacy_html::render(
-        "public/pairing_display.html",
-        shell,
+    let page_ctx = if let Some(pairing_rows_html) = pairing_rows_html {
         context! {
             round_number => round, pairing_exists => published, team_count,
-            debater_team_memberships_public => members_public, round_pairing,
-            byes => byes.iter().filter_map(|id| teams.get(id)).collect::<Vec<_>>(),
-            errors => unpaired.iter().filter_map(|id| teams.get(id)).collect::<Vec<_>>(),
+            debater_team_memberships_public => members_public,
+            pairing_rows_html,
+            byes => bye_teams,
+            errors => error_teams,
             ..navigation,
-        },
-        StatusCode::OK,
+        }
+    } else {
+        context! {
+            round_number => round, pairing_exists => published, team_count,
+            debater_team_memberships_public => members_public,
+            round_pairing => Vec::<()>::new(),
+            byes => bye_teams,
+            errors => error_teams,
+            ..navigation,
+        }
+    };
+    Ok((
+        version,
+        legacy_html::render(
+            "public/pairing_display.html",
+            shell,
+            page_ctx,
+            StatusCode::OK,
+        ),
     ))
+}
+
+fn render_pairing_rows_html(
+    rows: &[Assignment],
+    teams: &HashMap<i32, Team>,
+    members_public: bool,
+) -> String {
+    let mut out = String::with_capacity(rows.len() * 768 + 16);
+    out.push_str("\n        ");
+    for row in rows {
+        let gov = &teams[&row.government];
+        let opp = &teams[&row.opposition];
+        out.push_str(
+            "\n        <tr>\n            <td data-label=\"Government\">\n                <div class=\"team-names\">\n                    ",
+        );
+        legacy_html::write_escaped_html(&mut out, &gov.name);
+        out.push_str("\n                </div>\n                ");
+        if members_public {
+            out.push_str("\n                <div class=\"member-names\">\n                    ");
+            legacy_html::write_escaped_html(&mut out, &gov.debaters);
+            out.push_str("\n                </div>\n                ");
+        }
+        out.push_str(
+            "\n            </td>\n            <td data-label=\"Opposition\">\n                <div class=\"team-names\">\n                    ",
+        );
+        legacy_html::write_escaped_html(&mut out, &opp.name);
+        out.push_str("\n                </div>\n                ");
+        if members_public {
+            out.push_str("\n                <div class=\"member-names\">\n                    ");
+            legacy_html::write_escaped_html(&mut out, &opp.debaters);
+            out.push_str("\n                </div>\n                ");
+        }
+        out.push_str(
+            "\n            </td>\n            <td data-label=\"Judge\">\n                ",
+        );
+        let multi = row.judges.len() > 1;
+        for judge in &row.judges {
+            if multi && judge.is_chair {
+                out.push_str("\n                    \n                    <b>");
+                legacy_html::write_escaped_html(&mut out, &judge.name);
+                out.push_str("</b><br>\n                    \n                ");
+            } else {
+                out.push_str("\n                    \n                    ");
+                legacy_html::write_escaped_html(&mut out, &judge.name);
+                out.push_str("<br>\n                    \n                ");
+            }
+        }
+        out.push_str("\n            </td>\n            <td data-label=\"Room\">");
+        if let Some(room) = &row.room {
+            legacy_html::write_escaped_html(&mut out, room);
+        }
+        out.push_str("</td>\n        </tr>\n        ");
+    }
+    out
 }
 
 async fn has_inrounds(db: &mut MySqlConnection) -> Result<bool, sqlx::Error> {

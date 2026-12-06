@@ -86,22 +86,28 @@ static URLS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
 });
 
 // Match Python's Unicode casefold, including multi-character folds and final sigma.
-static CASEFOLD: LazyLock<BTreeMap<char, &str>> = LazyLock::new(|| {
-    include_str!("casefold.tsv")
+static CASEFOLD: LazyLock<Vec<(char, &'static str)>> = LazyLock::new(|| {
+    let mut entries: Vec<(char, &'static str)> = include_str!("casefold.tsv")
         .lines()
         .skip(1)
         .map(|line| {
             let (key, value) = line.split_once('\t').expect("casefold mapping row");
             (key.chars().next().expect("casefold mapping key"), value)
         })
-        .collect()
+        .collect();
+    entries.sort_unstable_by_key(|&(key, _)| key);
+    entries
 });
 
 pub(crate) fn casefold(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    let table = &*CASEFOLD;
     let mut folded = String::with_capacity(name.len());
     for ch in name.chars() {
-        if let Some(replacement) = CASEFOLD.get(&ch) {
-            folded.push_str(replacement);
+        if let Ok(index) = table.binary_search_by_key(&ch, |&(key, _)| key) {
+            folded.push_str(table[index].1);
         } else {
             folded.push(ch);
         }
@@ -244,509 +250,513 @@ static TEMPLATE_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
             ""
         }
     });
-    for (name, template) in [
-        (
-            "base/__wide.html",
-            include_str!("../../../../mittab/templates/base/__wide.html"),
-        ),
-        (
-            "base/__normal.html",
-            include_str!("../../../../mittab/templates/base/__normal.html"),
-        ),
-        (
-            "base/_navigation.html",
-            include_str!("../../../../mittab/templates/base/_navigation.html"),
-        ),
-        (
-            "base/_public_navigation.html",
-            include_str!("../../../../mittab/templates/base/_public_navigation.html"),
-        ),
-        (
-            "public/access_error.html",
-            include_str!("../../../../mittab/templates/public/access_error.html"),
-        ),
-        (
-            "common/403.html",
-            include_str!("../../../../mittab/templates/common/403.html"),
-        ),
-        (
-            "common/404.html",
-            include_str!("../../../../mittab/templates/common/404.html"),
-        ),
-        (
-            "common/500.html",
-            include_str!("../../../../mittab/templates/common/500.html"),
-        ),
-        (
-            "tab/email_management.html",
-            include_str!("../../../../mittab/templates/tab/email_management.html"),
-        ),
-        (
-            "tab/_team_code_emails.html",
-            include_str!("../../../../mittab/templates/tab/_team_code_emails.html"),
-        ),
-        (
-            "tab/_email_preview.html",
-            include_str!("../../../../mittab/templates/tab/_email_preview.html"),
-        ),
-        (
-            "emails/base.html",
-            include_str!("../../../../mittab/templates/emails/base.html"),
-        ),
-        (
-            "emails/team_portal.html",
-            include_str!("../../../../mittab/templates/emails/team_portal.html"),
-        ),
-        (
-            "registration/_tournament_link_table.html",
-            include_str!("../../../../mittab/templates/registration/_tournament_link_table.html"),
-        ),
-        (
-            "registration/_tournament_link_form.html",
-            include_str!("../../../../mittab/templates/registration/_tournament_link_form.html"),
-        ),
-        (
-            "registration/admin_list.html",
-            include_str!("../../../../mittab/templates/registration/admin_list.html"),
-        ),
-        (
-            "tab/public_homepage.html",
-            include_str!("../../../../mittab/templates/tab/public_homepage.html"),
-        ),
-        (
-            "registration/portal.html",
-            include_str!("../../../../mittab/templates/registration/portal.html"),
-        ),
-        (
-            "registration/code_lookup.html",
-            include_str!("../../../../mittab/templates/registration/code_lookup.html"),
-        ),
-        (
-            "registration/_team_form.html",
-            include_str!("../../../../mittab/templates/registration/_team_form.html"),
-        ),
-        (
-            "registration/_judge_form.html",
-            include_str!("../../../../mittab/templates/registration/_judge_form.html"),
-        ),
-        (
-            "registration/_debater_card.html",
-            include_str!("../../../../mittab/templates/registration/_debater_card.html"),
-        ),
-        (
-            "registration/_input_group.html",
-            include_str!("../../../../mittab/templates/registration/_input_group.html"),
-        ),
-        (
-            "registration/team_portal.html",
-            include_str!("../../../../mittab/templates/registration/team_portal.html"),
-        ),
-        (
-            "registration/team_portal_search.html",
-            include_str!("../../../../mittab/templates/registration/team_portal_search.html"),
-        ),
-        (
-            "public/e_ballot_search.html",
-            include_str!("../../../../mittab/templates/public/e_ballot_search.html"),
-        ),
-        (
-            "public/judge_portal.html",
-            include_str!("../../../../mittab/templates/public/judge_portal.html"),
-        ),
-        (
-            "ballots/previous_ballots.html",
-            include_str!("../../../../mittab/templates/ballots/previous_ballots.html"),
-        ),
-        (
-            "ballots/ballot_submitted.html",
-            include_str!("../../../../mittab/templates/ballots/ballot_submitted.html"),
-        ),
-        (
-            "ballots/round_entry.html",
-            include_str!("../../../../mittab/templates/ballots/round_entry.html"),
-        ),
-        (
-            "ballots/round_entry_multiple.html",
-            include_str!("../../../../mittab/templates/ballots/round_entry_multiple.html"),
-        ),
-        (
-            "ballots/_form.html",
-            include_str!("../../../../mittab/templates/ballots/_form.html"),
-        ),
-        (
-            "emails/judge_ballot_code.html",
-            include_str!("../../../../mittab/templates/emails/judge_ballot_code.html"),
-        ),
-        (
-            "emails/registration_confirmation.html",
-            include_str!("../../../../mittab/templates/emails/registration_confirmation.html"),
-        ),
-        (
-            "emails/written_rfd.html",
-            include_str!("../../../../mittab/templates/emails/written_rfd.html"),
-        ),
-        (
-            "public/home.html",
-            include_str!("../../../../mittab/templates/public/home.html"),
-        ),
-        (
-            "public/_external_information.html",
-            include_str!("../../../../mittab/templates/public/_external_information.html"),
-        ),
-        (
-            "public/motions.html",
-            include_str!("../../../../mittab/templates/public/motions.html"),
-        ),
-        (
-            "public/teams.html",
-            include_str!("../../../../mittab/templates/public/teams.html"),
-        ),
-        (
-            "public/judges.html",
-            include_str!("../../../../mittab/templates/public/judges.html"),
-        ),
-        (
-            "public/expected_records.html",
-            include_str!("../../../../mittab/templates/public/expected_records.html"),
-        ),
-        (
-            "public/_roster_changes.html",
-            include_str!("../../../../mittab/templates/public/_roster_changes.html"),
-        ),
-        (
-            "motions/manage_motions.html",
-            include_str!("../../../../mittab/templates/motions/manage_motions.html"),
-        ),
-        (
-            "motions/edit_motion.html",
-            include_str!("../../../../mittab/templates/motions/edit_motion.html"),
-        ),
-        (
-            "public/public_ballots.html",
-            include_str!("../../../../mittab/templates/public/public_ballots.html"),
-        ),
-        (
-            "public/public_speaker_rankings.html",
-            include_str!("../../../../mittab/templates/public/public_speaker_rankings.html"),
-        ),
-        (
-            "public/public_team_results.html",
-            include_str!("../../../../mittab/templates/public/public_team_results.html"),
-        ),
-        (
-            "public/outround_pairing.html",
-            include_str!("../../../../mittab/templates/public/outround_pairing.html"),
-        ),
-        (
-            "public/pairing_display.html",
-            include_str!("../../../../mittab/templates/public/pairing_display.html"),
-        ),
-        (
-            "public/missing_ballots.html",
-            include_str!("../../../../mittab/templates/public/missing_ballots.html"),
-        ),
-        (
-            "public/_pairing_navigation.html",
-            include_str!("../../../../mittab/templates/public/_pairing_navigation.html"),
-        ),
-        (
-            "batch_check_in/check_in.html",
-            include_str!("../../../../mittab/templates/batch_check_in/check_in.html"),
-        ),
-        (
-            "batch_check_in/_checkin_pane.html",
-            include_str!("../../../../mittab/templates/batch_check_in/_checkin_pane.html"),
-        ),
-        (
-            "batch_check_in/history.html",
-            include_str!("../../../../mittab/templates/batch_check_in/history.html"),
-        ),
-        (
-            "common/list_data.html",
-            include_str!("../../../../mittab/templates/common/list_data.html"),
-        ),
-        (
-            "common/data_entry.html",
-            include_str!("../../../../mittab/templates/common/data_entry.html"),
-        ),
-        (
-            "common/data_entry_multiple.html",
-            include_str!("../../../../mittab/templates/common/data_entry_multiple.html"),
-        ),
-        (
-            "common/_form.html",
-            include_str!("../../../../mittab/templates/common/_form.html"),
-        ),
-        (
-            "common/data_upload.html",
-            include_str!("../../../../mittab/templates/common/data_upload.html"),
-        ),
-        (
-            "common/_upload_error.html",
-            include_str!("../../../../mittab/templates/common/_upload_error.html"),
-        ),
-        (
-            "tab/school_detail.html",
-            include_str!("../../../../mittab/templates/tab/school_detail.html"),
-        ),
-        (
-            "tab/room_detail.html",
-            include_str!("../../../../mittab/templates/tab/room_detail.html"),
-        ),
-        (
-            "tab/debater_detail.html",
-            include_str!("../../../../mittab/templates/tab/debater_detail.html"),
-        ),
-        (
-            "tab/team_detail.html",
-            include_str!("../../../../mittab/templates/tab/team_detail.html"),
-        ),
-        (
-            "tab/judge_detail.html",
-            include_str!("../../../../mittab/templates/tab/judge_detail.html"),
-        ),
-        (
-            "tab/rank_teams.html",
-            include_str!("../../../../mittab/templates/tab/rank_teams.html"),
-        ),
-        (
-            "tab/judge_speaker_points.html",
-            include_str!("../../../../mittab/templates/tab/judge_speaker_points.html"),
-        ),
-        (
-            "tab/_speaker_points_chart.html",
-            include_str!("../../../../mittab/templates/tab/_speaker_points_chart.html"),
-        ),
-        (
-            "pairing/manage_ranking_groups.html",
-            include_str!("../../../../mittab/templates/pairing/manage_ranking_groups.html"),
-        ),
-        (
-            "pairing/manage_room_tags.html",
-            include_str!("../../../../mittab/templates/pairing/manage_room_tags.html"),
-        ),
-        (
-            "tab/rank_debaters.html",
-            include_str!("../../../../mittab/templates/tab/rank_debaters.html"),
-        ),
-        (
-            "tab/rank_teams_component.html",
-            include_str!("../../../../mittab/templates/tab/rank_teams_component.html"),
-        ),
-        (
-            "tab/rank_debaters_component.html",
-            include_str!("../../../../mittab/templates/tab/rank_debaters_component.html"),
-        ),
-        (
-            "tab/_rank_teams_table.html",
-            include_str!("../../../../mittab/templates/tab/_rank_teams_table.html"),
-        ),
-        (
-            "tab/_rank_debaters_table.html",
-            include_str!("../../../../mittab/templates/tab/_rank_debaters_table.html"),
-        ),
-        (
-            "common/_audit_trail.html",
-            include_str!("../../../../mittab/templates/common/_audit_trail.html"),
-        ),
-        (
-            "ui/form.html",
-            include_str!("../../../../mittab/templates/ui/form.html"),
-        ),
-        (
-            "common/index.html",
-            include_str!("../../../../mittab/templates/common/index.html"),
-        ),
-        (
-            "common/_index_list.html",
-            include_str!("../../../../mittab/templates/common/_index_list.html"),
-        ),
-        (
-            "common/_quick_search.html",
-            include_str!("../../../../mittab/templates/common/_quick_search.html"),
-        ),
-        (
-            "apda_board/home.html",
-            include_str!("../../../../mittab/templates/apda_board/home.html"),
-        ),
-        (
-            "apda_board/school_detail.html",
-            include_str!("../../../../mittab/templates/apda_board/school_detail.html"),
-        ),
-        (
-            "apda_board/debater_detail.html",
-            include_str!("../../../../mittab/templates/apda_board/debater_detail.html"),
-        ),
-        (
-            "apda_board/outrounds.html",
-            include_str!("../../../../mittab/templates/apda_board/outrounds.html"),
-        ),
-        (
-            "apda_board/inrounds.html",
-            include_str!("../../../../mittab/templates/apda_board/inrounds.html"),
-        ),
-        (
-            "apda_board/judges.html",
-            include_str!("../../../../mittab/templates/apda_board/judges.html"),
-        ),
-        (
-            "apda_board/_pairing.html",
-            include_str!("../../../../mittab/templates/apda_board/_pairing.html"),
-        ),
-        (
-            "apda_board/tab_cards.html",
-            include_str!("../../../../mittab/templates/apda_board/tab_cards.html"),
-        ),
-        (
-            "public/tab_cards.html",
-            include_str!("../../../../mittab/templates/public/tab_cards.html"),
-        ),
-        (
-            "tab/tab_card.html",
-            include_str!("../../../../mittab/templates/tab/tab_card.html"),
-        ),
-        (
-            "tab/pretty_tab_card.html",
-            include_str!("../../../../mittab/templates/tab/pretty_tab_card.html"),
-        ),
-        (
-            "tab/all_tab_cards.html",
-            include_str!("../../../../mittab/templates/tab/all_tab_cards.html"),
-        ),
-        (
-            "outrounds/pairing_base.html",
-            include_str!("../../../../mittab/templates/outrounds/pairing_base.html"),
-        ),
-        (
-            "outrounds/pairing_card.html",
-            include_str!("../../../../mittab/templates/outrounds/pairing_card.html"),
-        ),
-        (
-            "outrounds/ballot.html",
-            include_str!("../../../../mittab/templates/outrounds/ballot.html"),
-        ),
-        (
-            "outrounds/_form.html",
-            include_str!("../../../../mittab/templates/outrounds/_form.html"),
-        ),
-        (
-            "outrounds/forum_result.html",
-            include_str!("../../../../mittab/templates/outrounds/forum_result.html"),
-        ),
-        (
-            "pairing/judge_dropdown.html",
-            include_str!("../../../../mittab/templates/pairing/judge_dropdown.html"),
-        ),
-        (
-            "pairing/room_dropdown.html",
-            include_str!("../../../../mittab/templates/pairing/room_dropdown.html"),
-        ),
-        (
-            "pairing/team_dropdown.html",
-            include_str!("../../../../mittab/templates/pairing/team_dropdown.html"),
-        ),
-        (
-            "pairing/pair_round.html",
-            include_str!("../../../../mittab/templates/pairing/pair_round.html"),
-        ),
-        (
-            "pairing/confirm_re_pair.html",
-            include_str!("../../../../mittab/templates/pairing/confirm_re_pair.html"),
-        ),
-        (
-            "pairing/pairing_control.html",
-            include_str!("../../../../mittab/templates/pairing/pairing_control.html"),
-        ),
-        (
-            "pairing/_round_tabs.html",
-            include_str!("../../../../mittab/templates/pairing/_round_tabs.html"),
-        ),
-        (
-            "pairing/_pairing_card.html",
-            include_str!("../../../../mittab/templates/pairing/_pairing_card.html"),
-        ),
-        (
-            "pairing/_manual_history.html",
-            include_str!("../../../../mittab/templates/pairing/_manual_history.html"),
-        ),
-        (
-            "common/_return_to_input.html",
-            include_str!("../../../../mittab/templates/common/_return_to_input.html"),
-        ),
-        (
-            "tab/round_stats.html",
-            include_str!("../../../../mittab/templates/tab/round_stats.html"),
-        ),
-        (
-            "tab/backup_list.html",
-            include_str!("../../../../mittab/templates/tab/backup_list.html"),
-        ),
-        (
-            "ui/field.html",
-            include_str!("../../../../mittab/templates/ui/field.html"),
-        ),
-        (
-            "public/staff_login.html",
-            include_str!("../../../../mittab/templates/public/staff_login.html"),
-        ),
-        (
-            "tab/start_tournament.html",
-            include_str!("../../../../mittab/templates/tab/start_tournament.html"),
-        ),
-        (
-            "tab/tournament_todo.html",
-            include_str!("../../../../mittab/templates/tab/tournament_todo.html"),
-        ),
-        (
-            "tab/settings_form.html",
-            include_str!("../../../../mittab/templates/tab/settings_form.html"),
-        ),
-        (
-            "tab/_custom_staff_role_form.html",
-            include_str!("../../../../mittab/templates/tab/_custom_staff_role_form.html"),
-        ),
-        (
-            "tab/forum_post.html",
-            include_str!("../../../../mittab/templates/tab/forum_post.html"),
-        ),
-        (
-            "rankings/public_rankings_control.html",
-            include_str!("../../../../mittab/templates/rankings/public_rankings_control.html"),
-        ),
-        (
-            "rankings/_toggle_switch.html",
-            include_str!("../../../../mittab/templates/rankings/_toggle_switch.html"),
-        ),
-        (
-            "tab/roster_log.html",
-            include_str!("../../../../mittab/templates/tab/roster_log.html"),
-        ),
-        (
-            "tab/edit_roster_log.html",
-            include_str!("../../../../mittab/templates/tab/edit_roster_log.html"),
-        ),
-        (
-            "tab/invite_staff.html",
-            include_str!("../../../../mittab/templates/tab/invite_staff.html"),
-        ),
-        (
-            "emails/staff_invite.html",
-            include_str!("../../../../mittab/templates/emails/staff_invite.html"),
-        ),
-        (
-            "registration/staff_invite_confirm.html",
-            include_str!("../../../../mittab/templates/registration/staff_invite_confirm.html"),
-        ),
-        (
-            "registration/staff_invite_complete.html",
-            include_str!("../../../../mittab/templates/registration/staff_invite_complete.html"),
-        ),
-    ] {
-        env.add_template_owned(name, translate(name, template))
-            .expect("valid legacy template");
-    }
+    env.set_loader(|name| {
+        Ok(RAW_TEMPLATES
+            .iter()
+            .find(|&&(key, _)| key == name)
+            .map(|&(key, template)| translate(key, template)))
+    });
     env
 });
+
+const RAW_TEMPLATES: &[(&str, &str)] = &[
+    (
+        "base/__wide.html",
+        include_str!("../../../../mittab/templates/base/__wide.html"),
+    ),
+    (
+        "base/__normal.html",
+        include_str!("../../../../mittab/templates/base/__normal.html"),
+    ),
+    (
+        "base/_navigation.html",
+        include_str!("../../../../mittab/templates/base/_navigation.html"),
+    ),
+    (
+        "base/_public_navigation.html",
+        include_str!("../../../../mittab/templates/base/_public_navigation.html"),
+    ),
+    (
+        "public/access_error.html",
+        include_str!("../../../../mittab/templates/public/access_error.html"),
+    ),
+    (
+        "common/403.html",
+        include_str!("../../../../mittab/templates/common/403.html"),
+    ),
+    (
+        "common/404.html",
+        include_str!("../../../../mittab/templates/common/404.html"),
+    ),
+    (
+        "common/500.html",
+        include_str!("../../../../mittab/templates/common/500.html"),
+    ),
+    (
+        "tab/email_management.html",
+        include_str!("../../../../mittab/templates/tab/email_management.html"),
+    ),
+    (
+        "tab/_team_code_emails.html",
+        include_str!("../../../../mittab/templates/tab/_team_code_emails.html"),
+    ),
+    (
+        "tab/_email_preview.html",
+        include_str!("../../../../mittab/templates/tab/_email_preview.html"),
+    ),
+    (
+        "emails/base.html",
+        include_str!("../../../../mittab/templates/emails/base.html"),
+    ),
+    (
+        "emails/team_portal.html",
+        include_str!("../../../../mittab/templates/emails/team_portal.html"),
+    ),
+    (
+        "registration/_tournament_link_table.html",
+        include_str!("../../../../mittab/templates/registration/_tournament_link_table.html"),
+    ),
+    (
+        "registration/_tournament_link_form.html",
+        include_str!("../../../../mittab/templates/registration/_tournament_link_form.html"),
+    ),
+    (
+        "registration/admin_list.html",
+        include_str!("../../../../mittab/templates/registration/admin_list.html"),
+    ),
+    (
+        "tab/public_homepage.html",
+        include_str!("../../../../mittab/templates/tab/public_homepage.html"),
+    ),
+    (
+        "registration/portal.html",
+        include_str!("../../../../mittab/templates/registration/portal.html"),
+    ),
+    (
+        "registration/code_lookup.html",
+        include_str!("../../../../mittab/templates/registration/code_lookup.html"),
+    ),
+    (
+        "registration/_team_form.html",
+        include_str!("../../../../mittab/templates/registration/_team_form.html"),
+    ),
+    (
+        "registration/_judge_form.html",
+        include_str!("../../../../mittab/templates/registration/_judge_form.html"),
+    ),
+    (
+        "registration/_debater_card.html",
+        include_str!("../../../../mittab/templates/registration/_debater_card.html"),
+    ),
+    (
+        "registration/_input_group.html",
+        include_str!("../../../../mittab/templates/registration/_input_group.html"),
+    ),
+    (
+        "registration/team_portal.html",
+        include_str!("../../../../mittab/templates/registration/team_portal.html"),
+    ),
+    (
+        "registration/team_portal_search.html",
+        include_str!("../../../../mittab/templates/registration/team_portal_search.html"),
+    ),
+    (
+        "public/e_ballot_search.html",
+        include_str!("../../../../mittab/templates/public/e_ballot_search.html"),
+    ),
+    (
+        "public/judge_portal.html",
+        include_str!("../../../../mittab/templates/public/judge_portal.html"),
+    ),
+    (
+        "ballots/previous_ballots.html",
+        include_str!("../../../../mittab/templates/ballots/previous_ballots.html"),
+    ),
+    (
+        "ballots/ballot_submitted.html",
+        include_str!("../../../../mittab/templates/ballots/ballot_submitted.html"),
+    ),
+    (
+        "ballots/round_entry.html",
+        include_str!("../../../../mittab/templates/ballots/round_entry.html"),
+    ),
+    (
+        "ballots/round_entry_multiple.html",
+        include_str!("../../../../mittab/templates/ballots/round_entry_multiple.html"),
+    ),
+    (
+        "ballots/_form.html",
+        include_str!("../../../../mittab/templates/ballots/_form.html"),
+    ),
+    (
+        "emails/judge_ballot_code.html",
+        include_str!("../../../../mittab/templates/emails/judge_ballot_code.html"),
+    ),
+    (
+        "emails/registration_confirmation.html",
+        include_str!("../../../../mittab/templates/emails/registration_confirmation.html"),
+    ),
+    (
+        "emails/written_rfd.html",
+        include_str!("../../../../mittab/templates/emails/written_rfd.html"),
+    ),
+    (
+        "public/home.html",
+        include_str!("../../../../mittab/templates/public/home.html"),
+    ),
+    (
+        "public/_external_information.html",
+        include_str!("../../../../mittab/templates/public/_external_information.html"),
+    ),
+    (
+        "public/motions.html",
+        include_str!("../../../../mittab/templates/public/motions.html"),
+    ),
+    (
+        "public/teams.html",
+        include_str!("../../../../mittab/templates/public/teams.html"),
+    ),
+    (
+        "public/judges.html",
+        include_str!("../../../../mittab/templates/public/judges.html"),
+    ),
+    (
+        "public/expected_records.html",
+        include_str!("../../../../mittab/templates/public/expected_records.html"),
+    ),
+    (
+        "public/_roster_changes.html",
+        include_str!("../../../../mittab/templates/public/_roster_changes.html"),
+    ),
+    (
+        "motions/manage_motions.html",
+        include_str!("../../../../mittab/templates/motions/manage_motions.html"),
+    ),
+    (
+        "motions/edit_motion.html",
+        include_str!("../../../../mittab/templates/motions/edit_motion.html"),
+    ),
+    (
+        "public/public_ballots.html",
+        include_str!("../../../../mittab/templates/public/public_ballots.html"),
+    ),
+    (
+        "public/public_speaker_rankings.html",
+        include_str!("../../../../mittab/templates/public/public_speaker_rankings.html"),
+    ),
+    (
+        "public/public_team_results.html",
+        include_str!("../../../../mittab/templates/public/public_team_results.html"),
+    ),
+    (
+        "public/outround_pairing.html",
+        include_str!("../../../../mittab/templates/public/outround_pairing.html"),
+    ),
+    (
+        "public/pairing_display.html",
+        include_str!("../../../../mittab/templates/public/pairing_display.html"),
+    ),
+    (
+        "public/missing_ballots.html",
+        include_str!("../../../../mittab/templates/public/missing_ballots.html"),
+    ),
+    (
+        "public/_pairing_navigation.html",
+        include_str!("../../../../mittab/templates/public/_pairing_navigation.html"),
+    ),
+    (
+        "batch_check_in/check_in.html",
+        include_str!("../../../../mittab/templates/batch_check_in/check_in.html"),
+    ),
+    (
+        "batch_check_in/_checkin_pane.html",
+        include_str!("../../../../mittab/templates/batch_check_in/_checkin_pane.html"),
+    ),
+    (
+        "batch_check_in/history.html",
+        include_str!("../../../../mittab/templates/batch_check_in/history.html"),
+    ),
+    (
+        "common/list_data.html",
+        include_str!("../../../../mittab/templates/common/list_data.html"),
+    ),
+    (
+        "common/data_entry.html",
+        include_str!("../../../../mittab/templates/common/data_entry.html"),
+    ),
+    (
+        "common/data_entry_multiple.html",
+        include_str!("../../../../mittab/templates/common/data_entry_multiple.html"),
+    ),
+    (
+        "common/_form.html",
+        include_str!("../../../../mittab/templates/common/_form.html"),
+    ),
+    (
+        "common/data_upload.html",
+        include_str!("../../../../mittab/templates/common/data_upload.html"),
+    ),
+    (
+        "common/_upload_error.html",
+        include_str!("../../../../mittab/templates/common/_upload_error.html"),
+    ),
+    (
+        "tab/school_detail.html",
+        include_str!("../../../../mittab/templates/tab/school_detail.html"),
+    ),
+    (
+        "tab/room_detail.html",
+        include_str!("../../../../mittab/templates/tab/room_detail.html"),
+    ),
+    (
+        "tab/debater_detail.html",
+        include_str!("../../../../mittab/templates/tab/debater_detail.html"),
+    ),
+    (
+        "tab/team_detail.html",
+        include_str!("../../../../mittab/templates/tab/team_detail.html"),
+    ),
+    (
+        "tab/judge_detail.html",
+        include_str!("../../../../mittab/templates/tab/judge_detail.html"),
+    ),
+    (
+        "tab/rank_teams.html",
+        include_str!("../../../../mittab/templates/tab/rank_teams.html"),
+    ),
+    (
+        "tab/judge_speaker_points.html",
+        include_str!("../../../../mittab/templates/tab/judge_speaker_points.html"),
+    ),
+    (
+        "tab/_speaker_points_chart.html",
+        include_str!("../../../../mittab/templates/tab/_speaker_points_chart.html"),
+    ),
+    (
+        "pairing/manage_ranking_groups.html",
+        include_str!("../../../../mittab/templates/pairing/manage_ranking_groups.html"),
+    ),
+    (
+        "pairing/manage_room_tags.html",
+        include_str!("../../../../mittab/templates/pairing/manage_room_tags.html"),
+    ),
+    (
+        "tab/rank_debaters.html",
+        include_str!("../../../../mittab/templates/tab/rank_debaters.html"),
+    ),
+    (
+        "tab/rank_teams_component.html",
+        include_str!("../../../../mittab/templates/tab/rank_teams_component.html"),
+    ),
+    (
+        "tab/rank_debaters_component.html",
+        include_str!("../../../../mittab/templates/tab/rank_debaters_component.html"),
+    ),
+    (
+        "tab/_rank_teams_table.html",
+        include_str!("../../../../mittab/templates/tab/_rank_teams_table.html"),
+    ),
+    (
+        "tab/_rank_debaters_table.html",
+        include_str!("../../../../mittab/templates/tab/_rank_debaters_table.html"),
+    ),
+    (
+        "common/_audit_trail.html",
+        include_str!("../../../../mittab/templates/common/_audit_trail.html"),
+    ),
+    (
+        "ui/form.html",
+        include_str!("../../../../mittab/templates/ui/form.html"),
+    ),
+    (
+        "common/index.html",
+        include_str!("../../../../mittab/templates/common/index.html"),
+    ),
+    (
+        "common/_index_list.html",
+        include_str!("../../../../mittab/templates/common/_index_list.html"),
+    ),
+    (
+        "common/_quick_search.html",
+        include_str!("../../../../mittab/templates/common/_quick_search.html"),
+    ),
+    (
+        "apda_board/home.html",
+        include_str!("../../../../mittab/templates/apda_board/home.html"),
+    ),
+    (
+        "apda_board/school_detail.html",
+        include_str!("../../../../mittab/templates/apda_board/school_detail.html"),
+    ),
+    (
+        "apda_board/debater_detail.html",
+        include_str!("../../../../mittab/templates/apda_board/debater_detail.html"),
+    ),
+    (
+        "apda_board/outrounds.html",
+        include_str!("../../../../mittab/templates/apda_board/outrounds.html"),
+    ),
+    (
+        "apda_board/inrounds.html",
+        include_str!("../../../../mittab/templates/apda_board/inrounds.html"),
+    ),
+    (
+        "apda_board/judges.html",
+        include_str!("../../../../mittab/templates/apda_board/judges.html"),
+    ),
+    (
+        "apda_board/_pairing.html",
+        include_str!("../../../../mittab/templates/apda_board/_pairing.html"),
+    ),
+    (
+        "apda_board/tab_cards.html",
+        include_str!("../../../../mittab/templates/apda_board/tab_cards.html"),
+    ),
+    (
+        "public/tab_cards.html",
+        include_str!("../../../../mittab/templates/public/tab_cards.html"),
+    ),
+    (
+        "tab/tab_card.html",
+        include_str!("../../../../mittab/templates/tab/tab_card.html"),
+    ),
+    (
+        "tab/pretty_tab_card.html",
+        include_str!("../../../../mittab/templates/tab/pretty_tab_card.html"),
+    ),
+    (
+        "tab/all_tab_cards.html",
+        include_str!("../../../../mittab/templates/tab/all_tab_cards.html"),
+    ),
+    (
+        "outrounds/pairing_base.html",
+        include_str!("../../../../mittab/templates/outrounds/pairing_base.html"),
+    ),
+    (
+        "outrounds/pairing_card.html",
+        include_str!("../../../../mittab/templates/outrounds/pairing_card.html"),
+    ),
+    (
+        "outrounds/ballot.html",
+        include_str!("../../../../mittab/templates/outrounds/ballot.html"),
+    ),
+    (
+        "outrounds/_form.html",
+        include_str!("../../../../mittab/templates/outrounds/_form.html"),
+    ),
+    (
+        "outrounds/forum_result.html",
+        include_str!("../../../../mittab/templates/outrounds/forum_result.html"),
+    ),
+    (
+        "pairing/judge_dropdown.html",
+        include_str!("../../../../mittab/templates/pairing/judge_dropdown.html"),
+    ),
+    (
+        "pairing/room_dropdown.html",
+        include_str!("../../../../mittab/templates/pairing/room_dropdown.html"),
+    ),
+    (
+        "pairing/team_dropdown.html",
+        include_str!("../../../../mittab/templates/pairing/team_dropdown.html"),
+    ),
+    (
+        "pairing/pair_round.html",
+        include_str!("../../../../mittab/templates/pairing/pair_round.html"),
+    ),
+    (
+        "pairing/confirm_re_pair.html",
+        include_str!("../../../../mittab/templates/pairing/confirm_re_pair.html"),
+    ),
+    (
+        "pairing/pairing_control.html",
+        include_str!("../../../../mittab/templates/pairing/pairing_control.html"),
+    ),
+    (
+        "pairing/_round_tabs.html",
+        include_str!("../../../../mittab/templates/pairing/_round_tabs.html"),
+    ),
+    (
+        "pairing/_pairing_card.html",
+        include_str!("../../../../mittab/templates/pairing/_pairing_card.html"),
+    ),
+    (
+        "pairing/_manual_history.html",
+        include_str!("../../../../mittab/templates/pairing/_manual_history.html"),
+    ),
+    (
+        "common/_return_to_input.html",
+        include_str!("../../../../mittab/templates/common/_return_to_input.html"),
+    ),
+    (
+        "tab/round_stats.html",
+        include_str!("../../../../mittab/templates/tab/round_stats.html"),
+    ),
+    (
+        "tab/backup_list.html",
+        include_str!("../../../../mittab/templates/tab/backup_list.html"),
+    ),
+    (
+        "ui/field.html",
+        include_str!("../../../../mittab/templates/ui/field.html"),
+    ),
+    (
+        "public/staff_login.html",
+        include_str!("../../../../mittab/templates/public/staff_login.html"),
+    ),
+    (
+        "tab/start_tournament.html",
+        include_str!("../../../../mittab/templates/tab/start_tournament.html"),
+    ),
+    (
+        "tab/tournament_todo.html",
+        include_str!("../../../../mittab/templates/tab/tournament_todo.html"),
+    ),
+    (
+        "tab/settings_form.html",
+        include_str!("../../../../mittab/templates/tab/settings_form.html"),
+    ),
+    (
+        "tab/_custom_staff_role_form.html",
+        include_str!("../../../../mittab/templates/tab/_custom_staff_role_form.html"),
+    ),
+    (
+        "tab/forum_post.html",
+        include_str!("../../../../mittab/templates/tab/forum_post.html"),
+    ),
+    (
+        "rankings/public_rankings_control.html",
+        include_str!("../../../../mittab/templates/rankings/public_rankings_control.html"),
+    ),
+    (
+        "rankings/_toggle_switch.html",
+        include_str!("../../../../mittab/templates/rankings/_toggle_switch.html"),
+    ),
+    (
+        "tab/roster_log.html",
+        include_str!("../../../../mittab/templates/tab/roster_log.html"),
+    ),
+    (
+        "tab/edit_roster_log.html",
+        include_str!("../../../../mittab/templates/tab/edit_roster_log.html"),
+    ),
+    (
+        "tab/invite_staff.html",
+        include_str!("../../../../mittab/templates/tab/invite_staff.html"),
+    ),
+    (
+        "emails/staff_invite.html",
+        include_str!("../../../../mittab/templates/emails/staff_invite.html"),
+    ),
+    (
+        "registration/staff_invite_confirm.html",
+        include_str!("../../../../mittab/templates/registration/staff_invite_confirm.html"),
+    ),
+    (
+        "registration/staff_invite_complete.html",
+        include_str!("../../../../mittab/templates/registration/staff_invite_complete.html"),
+    ),
+];
 
 fn write_escaped_to_minijinja(
     out: &mut minijinja::Output,
@@ -1270,6 +1280,13 @@ fn translate(name: &str, source: &str) -> String {
             "{% endfor %}",
             "{% endfor %}{% endif %}",
         ),
+        "public/pairing_display.html" => translated.replace(
+            "      <tbody>\n        {% for pairing in round_pairing %}",
+            "      <tbody>{% if pairing_rows_html is defined %}{{ pairing_rows_html|safe }}{% else %}\n        {% for pairing in round_pairing %}",
+        ).replace(
+            "        {% endfor %}\n      </tbody>",
+            "        {% endfor %}{% endif %}\n      </tbody>",
+        ),
         "pairing/pairing_control.html" => translated.replace(
             "{% for pairing in round_info %}\n      <div class=\"col-xl-6\">\n      {% include \"pairing/_pairing_card.html\" %}\n      </div>\n      {% endfor %}",
             "{% if pairing_cards_html is defined %}{{ pairing_cards_html|safe }}{% else %}{% for pairing in round_info %}\n      <div class=\"col-xl-6\">\n      {% include \"pairing/_pairing_card.html\" %}\n      </div>\n      {% endfor %}{% endif %}",
@@ -1649,7 +1666,6 @@ pub(crate) async fn shell_from_parts(
         _ => None,
     };
     Ok(context! {
-        urls => &*URLS,
         request => context! { path },
         user => context! { is_authenticated => actor != Actor::Anonymous, is_superuser => superuser },
         theme_variables => homepage_admin::theme_variables(&settings.string("theme_color", "")),
@@ -1724,9 +1740,48 @@ fn render_capacity_hint(template: &str) -> usize {
     }
 }
 
-pub fn warm_templates() {
-    let _ = &*URLS;
-    let _ = &*TEMPLATE_ENV;
+pub fn warm_public_shell() {
+    html::warm_webpack();
+    let env = &*TEMPLATE_ENV;
+    for name in [
+        "base/__wide.html",
+        "base/_navigation.html",
+        "base/_public_navigation.html",
+        "public/_pairing_navigation.html",
+        "public/pairing_display.html",
+        "public/outround_pairing.html",
+        "public/public_team_results.html",
+    ] {
+        let _ = env.get_template(name);
+    }
+    // Exercise the MiniJinja evaluator and theme/bundle helpers once at startup
+    // so the first live request avoids demand-paging cold render code.
+    let _ = render_fragment(
+        "public/pairing_display.html",
+        context! {
+            request => context! { path => "/public/pairings/" },
+            user => context! { is_authenticated => false, is_superuser => false },
+            theme_variables => homepage_admin::theme_variables(""),
+            public_pages => Vec::<PublicPage>::new(),
+            motions_enabled_flag => false,
+            is_apda_board_user => false,
+            can_add_scratches => false,
+            can_view_scratches => false,
+            can_checkins => false,
+            can_data_entry => false,
+            round_number => 0,
+            pairing_exists => false,
+            team_count => 0,
+            debater_team_memberships_public => false,
+            pairing_rows_html => "",
+            byes => Vec::<()>::new(),
+            errors => Vec::<()>::new(),
+            pairing_round_numbers => Vec::<i32>::new(),
+            current_round_number => 0,
+            varsity_outrounds_available => false,
+            novice_outrounds_available => false,
+        },
+    );
 }
 
 pub fn render_fragment(template: &str, page: Value) -> Result<String, minijinja::Error> {
@@ -1744,6 +1799,20 @@ pub fn render(template: &str, shell: Value, page: Value, status: StatusCode) -> 
         Err(error) => {
             eprintln!("Failed to render {template}: {}", error.kind());
             unavailable()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RAW_TEMPLATES, TEMPLATE_ENV};
+
+    #[test]
+    fn all_legacy_templates_compile() {
+        for &(name, _) in RAW_TEMPLATES {
+            TEMPLATE_ENV
+                .get_template(name)
+                .unwrap_or_else(|error| panic!("template {name} failed to compile: {error}"));
         }
     }
 }
