@@ -1,0 +1,30 @@
+[workspace]
+members = ["server", "tabulation"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package.mittab-tabulation]
+opt-level = 3
+
+[profile.release.package.minijinja]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.bigdecimal]
+opt-level = 3

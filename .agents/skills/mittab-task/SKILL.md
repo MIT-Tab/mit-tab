@@ -45,9 +45,10 @@ Windows developers should use WSL as described in CONTRIBUTING.md.
 ## Dev server and screenshots
 
 For changes with visible UI, run `"$S/dev-up"`. It migrates the private dev DB,
-loads `testing_db.json` on first use, starts webpack and Django, and prints the URL
+loads `testing_db.json` on first use, starts webpack and the Rust runtime, and prints the URL
 and log paths. Login **tab / password**. `--fresh` rebuilds only this checkout's
-DB; `--empty` uses initialize_tourney. Stop with `"$S/dev-down"`.
+DB; `--empty` uses initialize_tourney; `--django` starts the Django reference server.
+Stop with `"$S/dev-down"`.
 
 `"$S/shot" [--login] [--mobile] [--full] [--wait CSS] [--click CSS]
 [--element CSS] [--js JS] PATH OUT.png [PATH OUT.png ...]` captures pages.
