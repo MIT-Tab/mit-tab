@@ -7,7 +7,9 @@ remains in the repository as the parity reference and local fixture loader.
 
 ## Local development
 
-Start the Rust runtime with webpack watching frontend assets:
+Use rustup from the repository root so the toolchain in `rust-toolchain.toml`
+matches the one in CI and the runtime image build. Start the Rust runtime with
+webpack watching frontend assets.
 
 ```bash
 ./bin/dev-server
@@ -56,7 +58,7 @@ Restart the server after changing Rust code or compiled templates.
 | `MITTAB_DISABLE_ORIGIN_CACHE` | `0` | Set to `1` to bypass the in-process public page cache |
 | `MITTAB_SHARED_PUBLIC_CACHE` | `1` | Emits `Cache-Control: public, max-age=10, s-maxage=10, must-revalidate` and `Vary: Cookie` on anonymous public HTML GET/HEAD 200 responses; set to `0` to send `private, no-store` |
 | `MITTAB_PUBLIC_CACHE_REVALIDATE_MS` | `1000` | Bounded in-process freshness window (in ms, `0..=10000`) before a warm public cache entry revalidates its DB revision (key write paths including pairing/release, ballot & e-ballot submission, settings, motions, ranking visibility, outrounds, and backup restore evict immediately; other writes become visible within the revalidation window, and concurrent revalidations and misses are single-flight coalesced) |
-| `BACKUP_STORAGE`, `BACKUP_PREFIX`, `BACKUP_BUCKET`, `BACKUP_S3_ENDPOINT`, `AWS_*` | local `mittab/backups` | Local or S3-compatible backup storage |
+| `BACKUP_STORAGE`, `BACKUP_PREFIX`, `BACKUP_BUCKET`, `BACKUP_S3_ENDPOINT`, `AWS_*` | local `mittab/backups` | Use `LOCAL` on durable disk or `S3` with an explicit, tournament-specific prefix, bucket and credentials. Startup checks configuration locally. Verify actual storage access separately. |
 | `AWS_SES_*`, `MITTAB_PUBLIC_URL`, `MITTAB_ALLOWED_HOSTS` / `ALLOWED_HOSTS`, `AWS_MAILMANAGER_ADDRESS_LIST` | unset | Outbound SES email configuration (`MITTAB_PUBLIC_URL` sets the canonical link origin; when unset, `MITTAB_ALLOWED_HOSTS` / `ALLOWED_HOSTS` restricts accepted `Host` headers) |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (falls back to `MITTAB_SOURCE_REVISION`), `SENTRY_TRACES_SAMPLE_RATE` | unset (`SENTRY_TRACES_SAMPLE_RATE` defaults to `1.0`) | Error, panic, and transaction telemetry (route patterns only; no PII) |
 | `TAB_PASSWORD`, `ENTRY_PASSWORD`, `BOARD_PASSWORD` | unset | Initial passwords used by `mittab-server init` |
@@ -95,19 +97,44 @@ tooling.
 
 ## Cutover and rollback
 
-- **Adopting an existing Django database**: Point `mittab-server` at the
-  existing MySQL database. Leave `MITTAB_DJANGO_SECRET_KEY` unset unless the
-  existing tournament deployed a private per-tournament Django `SECRET_KEY`;
-  do not configure the public default key checked into `mittab/settings.py`.
-  Leaving `MITTAB_DJANGO_SECRET_KEY` unset requires signed-in staff to sign in
-  again once after cutover and invalidates pre-cutover Django invite links.
-- **Rollback**: A database originally created and migrated by Django can be
-  rolled back to Django directly. A fresh database initialized solely by
-  `mittab-server init` does not populate Django's `django_migrations` history
-  table, so moving a Rust-initialized tournament back to Django requires a
-  validated migration-history conversion or restoring a Django-compatible backup.
+1. Rehearse with a synthetic tournament and an isolated backup location.
+   Use the same revision for the web and static components. The standalone
+   DigitalOcean template targets `master` after merge. Set both GitHub branch
+   fields to the candidate branch for staging. Supply the database cluster,
+   database name and user, tab password, bucket and storage credentials through
+   the platform. The template uses the app ID for new backup prefixes. Preserve
+   the existing tournament-specific prefix on upgrades so prior backups remain
+   reachable. Limit storage credentials to that tournament.
+2. For a Django cutover, finish migrations through `tab.0059_bulkcheckinchange`
+   and `registration.0008_registration_schedule_eastern_time`. Stop writes,
+   take a private restorable snapshot and retain the previous release. Keep
+   database exports outside the checkout, build context and CI artifacts.
+3. Start the image. Its entrypoint runs `init` under a database lock and
+   preserves existing users and tournament data. Check `/healthz` for HTTP 200.
+   A database with only the schema and no current round returns HTTP 503.
+   Verify staff sign-in, current pairings, public visibility and static assets.
+   In staging, create and restore a backup and verify the roster and results.
+4. Leave `MITTAB_DJANGO_SECRET_KEY` unset unless the tournament used a private
+   Django key. Never configure the public default from `mittab/settings.py`.
+   Without a private key, staff must sign in again and old Django invite links
+   expire. Reissue outstanding invitations as needed.
+5. If rollback is needed, stop Rust writes and snapshot the latest state first.
+   On a database originally migrated by Django, restart the matching Django
+   release with fresh filesystem and shared caches. Check the current round
+   and published pages before reopening traffic. Rust `init` maintains the
+   `tournament_initialized` marker that prevents Django startup from flushing
+   an existing tournament. Rust-only sessions and invitations do not transfer.
+   A fresh Rust database lacks Django migration history. Use a validated
+   conversion or restore a Django-compatible snapshot before starting Django.
+   If direct rollback is required for a new tournament, run Django migrations
+   on the empty database before the first Rust `init`.
 
 ## Verification
+
+Use a disposable loopback MySQL instance. The parity tests generate their own
+data and use temporary local backups and a mock object store. For an optimized
+build, add `--release` to the server build and set `MITTAB_PARITY_PROFILE=release`
+for pytest.
 
 ```bash
 cargo fmt --manifest-path rust/Cargo.toml --all --check
@@ -115,5 +142,6 @@ cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml 
 cargo test --locked --workspace --all-targets --manifest-path rust/Cargo.toml
 DJANGO_SETTINGS_MODULE=mittab.settings uv run --frozen python -m rust.tabulation.compare_with_django
 cargo build --locked --manifest-path rust/Cargo.toml -p mittab-server
+npm exec -- webpack --config webpack.config.js --mode production
 MITTAB_FAKE_WEBPACK_LOADER=1 uv run --frozen pytest rust/server/test_django_parity.py
 ```

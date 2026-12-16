@@ -32,6 +32,7 @@ use crate::{
 
 pub enum BoardError {
     Closed,
+    Denied,
     Conflict(&'static str),
     Missing,
     Storage,
@@ -48,6 +49,7 @@ pub fn respond_error(actor: Actor, error: BoardError, back: &'static str) -> Res
     match error {
         BoardError::Storage => unavailable(),
         BoardError::Missing => private((StatusCode::NOT_FOUND, "Item not found.")),
+        BoardError::Denied => access::access_denied(),
         BoardError::Closed => private((StatusCode::FORBIDDEN, "Board access is unavailable.")),
         BoardError::Conflict(message) => html::render(
             "error.html",
@@ -67,26 +69,25 @@ pub fn csrf_error() -> Response {
     crate::http::support::csrf_failed()
 }
 
-pub async fn lock_board(db: &mut MySqlConnection, actor: Actor) -> Result<i32, BoardError> {
-    let Actor::User {
-        id, board: true, ..
-    } = actor
-    else {
-        return Err(BoardError::Closed);
-    };
+pub async fn lock_board(
+    db: &mut MySqlConnection,
+    app: &App,
+    actor: Actor,
+    headers: &HeaderMap,
+) -> Result<i32, BoardError> {
     crate::db::locks::lock_tournament_gate(db).await?;
-    let member = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM auth_user u
-              JOIN auth_user_groups ug ON ug.user_id = u.id JOIN auth_group g ON g.id = ug.group_id
-              WHERE u.id = ? AND u.is_active = TRUE AND g.name = 'APDA Board')",
-    )
-    .bind(id)
-    .fetch_one(&mut *db)
-    .await?;
-    if member == 0 || !access::board_access_open_on(db).await? {
-        return Err(BoardError::Closed);
+    // The session, account, group or tournament phase can change while queued.
+    match access::current_board(db, app, actor, headers).await {
+        Ok(Actor::User {
+            id, board: true, ..
+        }) => Ok(id),
+        Err(
+            access::PortalAccessError::Database
+            | access::PortalAccessError::Session(crate::auth::legacy_session::SessionError::Database),
+        ) => Err(BoardError::Storage),
+        Err(access::PortalAccessError::Denied) => Err(BoardError::Denied),
+        _ => Err(BoardError::Closed),
     }
-    Ok(id)
 }
 
 pub async fn home(
@@ -373,7 +374,7 @@ pub async fn update_judge(
     }
     let result = async {
         let mut db = app.db.begin().await?;
-        let user = lock_board(&mut db, actor).await?;
+        let user = lock_board(&mut db, &app, actor, &headers).await?;
         let Some((name, before)) = sqlx::query_as::<_, (String, bool)>(
             "SELECT name, is_dino FROM tab_judge WHERE id = ? FOR UPDATE",
         )

@@ -84,6 +84,9 @@ const TOURNAMENT_TABLES: &[&str] = &[
     "tab_tournamentstaffrole",
     "tab_usertournamentsetuppreference",
     "registration_infotext",
+    "registration_infolink",
+    "registration_registrationlink",
+    "registration_registrationconfig",
 ];
 
 pub fn routes() -> Router<App> {
@@ -220,7 +223,7 @@ async fn reset_tournament(
     db.commit()
         .await
         .map_err(|_| ResetError::Failed("Could not finish tournament reset"))?;
-    app.public_cache.clear_bracket_data();
+    app.public_cache.evict_all();
     Ok(true)
 }
 
@@ -244,13 +247,38 @@ async fn simulation_page(Extension(actor): Extension<Actor>, headers: HeaderMap)
     html::form_response(response, &headers, &csrf)
 }
 
-async fn simulate_http(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+async fn simulate_http(
+    State(app): State<App>,
+    Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let fields = Fields::parse(&body);
     if !login::valid_csrf(&headers, fields.get("csrfmiddlewaretoken")) {
         return login::csrf_error();
     }
-    match simulate(&app.db).await {
-        Ok(_) => access::found("/pairings/status/"),
+    if !simulation_enabled() {
+        return private((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Simulated rounds are disabled.",
+        ));
+    }
+    let Ok(mut db) = app.db.begin().await else {
+        return unavailable();
+    };
+    if lock_round(&mut db).await.is_err() {
+        return unavailable();
+    }
+    match access::settings_actor(&mut db, &app, actor, &headers).await {
+        Ok(_) => {}
+        Err(access::PortalAccessError::Database) => return unavailable(),
+        Err(_) => return access::access_denied(),
+    }
+    match simulate_locked(db).await {
+        Ok(_) => {
+            app.public_cache.evict_inround_pairings();
+            access::found("/pairings/status/")
+        }
         Err(message) => private((StatusCode::UNPROCESSABLE_ENTITY, message)),
     }
 }
@@ -262,6 +290,13 @@ pub async fn simulate(pool: &MySqlPool) -> Result<usize, &'static str> {
     let error = "Could not simulate the current round.";
     let mut db = pool.begin().await.map_err(|_| error)?;
     lock_round(&mut db).await.map_err(|_| error)?;
+    simulate_locked(db).await
+}
+
+async fn simulate_locked(
+    mut db: sqlx::Transaction<'_, sqlx::MySql>,
+) -> Result<usize, &'static str> {
+    let error = "Could not simulate the current round.";
     let current = Settings::load(&mut db, &["cur_round"])
         .await
         .map_err(|_| error)?

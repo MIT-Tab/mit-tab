@@ -1,6 +1,6 @@
 use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
-use crate::backups::Backups;
+use crate::backups::{Backups, objects::ObjectStore};
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 
@@ -162,6 +162,7 @@ impl Config {
                 Some(ca),
             )
         };
+        let (s3, prefix) = backup_destination()?;
         let django_secret = env::var("MITTAB_DJANGO_SECRET_KEY")
             .ok()
             .filter(|key| !key.is_empty());
@@ -177,10 +178,8 @@ impl Config {
                 user: username,
                 password,
                 ca,
-                prefix: env::var_os("BACKUP_PREFIX")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("mittab/backups")),
-                s3: env::var("BACKUP_STORAGE").is_ok_and(|storage| storage == "S3"),
+                prefix,
+                s3,
             },
         })
     }
@@ -204,6 +203,32 @@ impl Config {
             .connect_with(self.db.clone())
             .await
             .map_err(|_| "Could not connect to the MySQL database")
+    }
+}
+
+// Validate configuration locally before initialization. Never probe a bucket,
+// and never fall back to a shared prefix or ephemeral disk on a configuration error.
+fn backup_destination() -> Result<(bool, PathBuf), &'static str> {
+    let storage = env::var_os("BACKUP_STORAGE").unwrap_or_default();
+    let prefix = env::var_os("BACKUP_PREFIX").filter(|value| !value.is_empty());
+    match storage.to_str().map(str::trim) {
+        Some("" | "LOCAL") => Ok((
+            false,
+            prefix
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "mittab/backups".into()),
+        )),
+        Some("S3") => {
+            let prefix = prefix
+                .as_deref()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("Set a tournament-specific BACKUP_PREFIX for S3 backups")?;
+            ObjectStore::from_env(prefix)
+                .map_err(|_| "Invalid S3 backup configuration. Check the prefix, bucket, endpoint, region and credentials.")?;
+            Ok((true, prefix.into()))
+        }
+        _ => Err("BACKUP_STORAGE must be LOCAL or S3"),
     }
 }
 

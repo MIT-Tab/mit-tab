@@ -45,7 +45,15 @@ nosetests.xml
 # Vim
 *.swp
 
-# Dont commit the db files
+# Tournament backups and temporary dump files
+*.sql
+*.sql.*
+*.dump
+*.dump.*
+.mittab-backup-*
+!rust/server/schema/0001_initial.sql
+/backups/
+/dumps/
 mittab/backups/
 mittab/uploads/
 *.sqlite3
@@ -126,6 +134,5 @@ typings/
 
 .env
 
-*.dump.sql
 .vscode/
 /loadtest/

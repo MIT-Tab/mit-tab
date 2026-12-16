@@ -96,7 +96,7 @@ async fn prepare_locked(db: &mut MySqlConnection, initialize: bool) -> Result<()
     ";
 
     match status {
-        Some(true) => {}
+        Some(true) => validate_columns(db).await?,
         Some(false) => install_baseline(db).await?,
         None => {
             let empty = tables.iter().all(|name| name == "mittab_rust_schema");
@@ -204,19 +204,19 @@ async fn prepare_locked(db: &mut MySqlConnection, initialize: bool) -> Result<()
     }
     if initialize {
         initialize_tournament(db).await?;
+        // Django's deployment command flushes all data when this marker is absent.
+        // Set it after a successful init, including adoption and restart after a crash.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS tournament_initialized (id int NOT NULL PRIMARY KEY) ENGINE=InnoDB",
+        )
+        .execute(db)
+        .await
+        .map_err(|_| "Could not mark the tournament as initialized")?;
     }
     Ok(())
 }
 
 async fn install_sessions(db: &mut MySqlConnection) -> Result<(), &'static str> {
-    let applied =
-        sqlx::query_scalar::<_, bool>("SELECT applied FROM mittab_rust_schema WHERE version = 2")
-            .fetch_optional(&mut *db)
-            .await
-            .map_err(|_| "Could not read the session schema version")?;
-    if applied == Some(true) {
-        return Ok(());
-    }
     sqlx::query(
         "
         CREATE TABLE IF NOT EXISTS mittab_rust_session (

@@ -440,18 +440,23 @@ pub async fn pair(
     if !csrf_valid(&headers, &form.csrfmiddlewaretoken) {
         return crate::board::csrf_error();
     }
-    match pair_next(&app, actor, form.division).await {
+    match pair_next(&app, actor, &headers, form.division).await {
         Ok(()) => access::found(PATH),
         Err(error) => respond_error(actor, error, PATH),
     }
 }
 
-async fn pair_next(app: &App, actor: Actor, division: i32) -> Result<(), BoardError> {
+async fn pair_next(
+    app: &App,
+    actor: Actor,
+    headers: &HeaderMap,
+    division: i32,
+) -> Result<(), BoardError> {
     if !matches!(division, 0 | 1) {
         return Err(BoardError::Conflict("Choose a valid division."));
     }
     let mut db = app.db.begin().await?;
-    let user = lock_board(&mut db, actor).await?;
+    let user = lock_board(&mut db, app, actor, headers).await?;
     let settings = Settings::load(
         &mut db,
         &[
@@ -705,15 +710,21 @@ pub async fn correct(
     if !csrf_valid(&headers, &form.csrfmiddlewaretoken) {
         return crate::board::csrf_error();
     }
-    match correction(&app, actor, id, form).await {
+    match correction(&app, actor, &headers, id, form).await {
         Ok(()) => access::found(PATH),
         Err(error) => respond_error(actor, error, PATH),
     }
 }
 
-async fn correction(app: &App, actor: Actor, id: i32, form: Correction) -> Result<(), BoardError> {
+async fn correction(
+    app: &App,
+    actor: Actor,
+    headers: &HeaderMap,
+    id: i32,
+    form: Correction,
+) -> Result<(), BoardError> {
     let mut db = app.db.begin().await?;
-    let user = lock_board(&mut db, actor).await?;
+    let user = lock_board(&mut db, app, actor, headers).await?;
     let before = board_snapshot::capture(&mut db, Pairings::Outround).await?;
     let row = before.get(&id).ok_or(BoardError::Missing)?;
     if form.revision != row.revision() {

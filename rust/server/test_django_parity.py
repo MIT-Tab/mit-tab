@@ -52,12 +52,18 @@ PLACEMENTS = (
 API_PATHS = (COUNTS, DEBATERS, SCHOOLS, *PLACEMENTS)
 
 
+def rust_binary():
+    profile = os.environ.get("MITTAB_PARITY_PROFILE", "debug")
+    assert profile in {"debug", "release"}
+    return Path(__file__).parents[1] / "target" / profile / "mittab-server"
+
+
 @contextmanager
 def rust_server(session_key_configured=True, overrides=None):
     db = connection.settings_dict
     assert db["HOST"] in ("localhost", "127.0.0.1", "::1", "")
     assert db["NAME"].startswith("test_"), "Rust parity requires a disposable Django test DB"
-    binary = Path(__file__).parents[1] / "target" / "debug" / "mittab-server"
+    binary = rust_binary()
     environment = {
         **os.environ,
         "MITTAB_RUST_LISTEN": "127.0.0.1:0",
@@ -114,7 +120,19 @@ def request(port, path, *, method="GET", cookie=None, forwarded_proto=None, form
 
 
 @pytest.fixture(autouse=True)
-def isolate_tournament_settings(django_db_setup, django_db_blocker, settings, tmp_path_factory):
+def isolate_tournament_settings(django_db_setup, django_db_blocker, settings, tmp_path_factory, monkeypatch):
+    from mittab.libs import backup
+
+    # Never inherit an operator's backup location from the shell. Tests exercising
+    # object storage opt in explicitly with a loopback server and fake credentials.
+    backup_dir = str(tmp_path_factory.mktemp("parity-backups"))
+    monkeypatch.setenv("BACKUP_STORAGE", "LOCAL")
+    monkeypatch.setenv("BACKUP_PREFIX", backup_dir)
+    for key in ("BACKUP_BUCKET", "BACKUP_S3_ENDPOINT", "MITTAB_MYSQLDUMP"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(backup.storage, "BACKUP_PREFIX", backup_dir)
+    monkeypatch.setattr(backup, "BACKUP_STORAGE", backup.storage.LocalFilesystem())
+
     cache_dir = tmp_path_factory.mktemp("django-cache")
     settings.CACHES = {
         **settings.CACHES,
@@ -825,7 +843,7 @@ def rust_command(command, database, *, tab_password=None, overrides=None, args=(
     db = connection.settings_dict
     assert db["HOST"] in ("localhost", "127.0.0.1", "::1", "")
     assert database.startswith("test_")
-    binary = Path(__file__).parents[1] / "target" / "debug" / "mittab-server"
+    binary = rust_binary()
     environment = {
         **os.environ,
         "MYSQL_DATABASE": database,
@@ -857,11 +875,25 @@ def test_native_initialization_matches_django_mysql_schema_without_resetting_use
         cursor.execute(f"CREATE DATABASE `{database}` CHARACTER SET utf8mb4")
     try:
         init_password = "synthetic-test-tab"
+        for storage, prefix in (("S33", "test"), ("S3", ""), ("S3", "test")):
+            invalid = rust_command("init", database, tab_password=init_password, overrides={
+                "BACKUP_STORAGE": storage, "BACKUP_PREFIX": prefix, "BACKUP_BUCKET": "",
+                "AWS_SECRET_ACCESS_KEY": "synthetic-access-secret",
+            })
+            assert invalid.returncode == 1 and "synthetic-access-secret" not in invalid.stderr
+            with connection.cursor() as cursor:
+                cursor.execute(f"SHOW TABLES FROM `{database}`")
+                assert not cursor.fetchall()
         missing = rust_command("init", database)
         assert missing.returncode == 1
         assert "TAB_PASSWORD" in missing.stderr
         prepared = rust_command("migrate", database)
         assert prepared.returncode == 0, prepared.stderr
+        with connection.cursor() as cursor:
+            cursor.execute(f"SHOW TABLES FROM `{database}` LIKE 'tournament_initialized'")
+            assert not cursor.fetchall()
+        with rust_server(overrides={"MYSQL_DATABASE": database}) as port:
+            assert request(port, "/healthz")[0] == 503
         initialized = rust_command("init", database, tab_password=init_password)
         assert initialized.returncode == 0, initialized.stderr
 
@@ -897,6 +929,18 @@ def test_native_initialization_matches_django_mysql_schema_without_resetting_use
             assert cursor.fetchone()[0] == accounts["tab"][0]
             cursor.execute(f"SELECT name FROM `{database}`.tab_school")
             assert cursor.fetchall() == (("Saved",),)
+            cursor.execute(f"SHOW TABLES FROM `{database}` LIKE 'tournament_initialized'")
+            assert cursor.fetchone() == ("tournament_initialized",)
+            cursor.execute(f"DROP TABLE `{database}`.mittab_rust_session")
+        repaired = rust_command("init", database)
+        assert repaired.returncode == 0, repaired.stderr
+        with rust_server(overrides={"MYSQL_DATABASE": database}) as port:
+            assert request(port, "/healthz")[0] == 200
+            assert sign_in(port, "tab", init_password)[0] == 302
+        with connection.cursor() as cursor:
+            cursor.execute(f"ALTER TABLE `{database}`.tab_school DROP COLUMN apda_id")
+        damaged = rust_command("init", database)
+        assert damaged.returncode == 1 and "missing required" in damaged.stderr
     finally:
         with connection.cursor() as cursor:
             cursor.execute(f"DROP DATABASE `{database}`")
@@ -905,6 +949,9 @@ def test_native_initialization_matches_django_mysql_schema_without_resetting_use
 @pytest.mark.django_db(transaction=True)
 def test_native_migration_adopts_existing_latest_django_schema_without_resetting_tournament():
     database = connection.settings_dict["NAME"]
+    # Exercise adoption even when a previous test has installed the Rust metadata.
+    with connection.cursor() as cursor:
+        cursor.execute("DROP TABLE IF EXISTS mittab_rust_schema, tournament_initialized")
     school = School.objects.create(name="Keep School", apda_id=58)
     initialized = rust_command("init", database)
     assert initialized.returncode == 0, initialized.stderr
@@ -918,6 +965,11 @@ def test_native_migration_adopts_existing_latest_django_schema_without_resetting
     assert repeated.returncode == 0, repeated.stderr
     assert TabSettings.get("cur_round") == 4
     assert School.objects.get(pk=school.pk).apda_id == 58
+    # Django's deployment entrypoint would otherwise flush the entire database.
+    with patch("mittab.apps.tab.management.commands.ensure_tournament_initialized.call_command") as setup:
+        call_command("ensure_tournament_initialized", tab_password="rollback-test")
+        setup.assert_not_called()
+    assert TabSettings.get("cur_round", use_cache=False) == 4
 
 
 def load_cookies(headers):
@@ -8855,12 +8907,18 @@ def test_native_new_tournament_requires_confirmation_and_saves_previous_data(tmp
     Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1], victor=Round.GOV)
     config = RegistrationConfig.get_or_create_active()
     config.allow_new_registrations = True
+    config.new_registrations_close_at = timezone.now() + timedelta(days=1)
+    config.disc_scratches_open = True
     config.save()
+    RegistrationLink.objects.create(title="Old schedule", url="https://example.test/old")
+    InfoLink.objects.create(title="Old info", url="https://example.test/old")
     PublicRosterChange.objects.create(list_kind="teams", message="Before reset public history")
     confirm = "/pairing/confirm_start_tourny/"
     reset = "/pairing/start_tourny/"
     assert rust_command("migrate", connection.settings_dict["NAME"]).returncode == 0
-    with rust_server(overrides={"BACKUP_PREFIX": str(tmp_path), "BACKUP_STORAGE": ""}) as port:
+    with rust_server(overrides={"BACKUP_PREFIX": str(tmp_path), "BACKUP_STORAGE": "",
+                                "MITTAB_PUBLIC_CACHE_REVALIDATE_MS": "10000"}) as port:
+        assert b"Reset Team" in request(port, "/public/teams/")[2]
         status, headers, body = request(port, confirm, cookie=staff)
         assert status == 200 and b"Before Reset" in body, body
         assert request(port, reset, cookie=staff)[0] == 200
@@ -8884,7 +8942,11 @@ def test_native_new_tournament_requires_confirmation_and_saves_previous_data(tmp
         assert get_user_model().objects.filter(username="reset-staff").exists()
         assert TabSettings.get("cur_round", use_cache=False) == 1
         assert TabSettings.get("tournament_name", use_cache=False) == "New Tournament"
-        assert not RegistrationConfig.get_active().allow_new_registrations
+        config = RegistrationConfig.get_active()
+        assert not config.allow_new_registrations and not config.disc_scratches_open
+        assert config.new_registrations_close_at is None
+        assert not RegistrationLink.objects.exists() and not InfoLink.objects.exists()
+        assert b"Reset Team" not in request(port, "/public/teams/")[2]
         before, = tmp_path.glob("Before New Tournament*.dump.sql")
         assert b"Before reset public history" in before.read_bytes()
         assert b"Reset Team" in before.read_bytes()
@@ -11963,6 +12025,7 @@ def test_native_sentry_reports_route_templates_without_sensitive_request_values(
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Event, Thread
 
+    TabSettings.set("cur_round", 1)
     staff = legacy_tab_session("telemetry-staff")
     received = []
     recorded = Event()
@@ -11989,8 +12052,8 @@ def test_native_sentry_reports_route_templates_without_sensitive_request_values(
                 "SENTRY_DSN": f"http://fixture-key@127.0.0.1:{collector.server_port}/1",
                 "SENTRY_ENVIRONMENT": "fixture",
                 "SENTRY_TRACES_SAMPLE_RATE": "1",
-                "BACKUP_STORAGE": "S3",
-                "BACKUP_BUCKET": "",
+                # A regular file as the backup directory yields a local storage error.
+                "BACKUP_PREFIX": __file__,
             }
             with rust_server(overrides=env) as port:
                 assert request(port, "/healthz")[0] == 200
@@ -12478,9 +12541,11 @@ def test_queued_staff_mutations_reauthorize_after_lock_release(tmp_path):
     board_group = Group.objects.create(name="APDA Board")
     csrf = "b" * 32
 
-    def run_queued(port, username, path, form, revoke_fn):
+    def run_queued(port, username, path, form, revoke_fn, *, as_board=False):
         session = legacy_tab_session(username)
         user = get_user_model().objects.get(username=username)
+        if as_board:
+            user.groups.add(board_group)
         headers = {"Cookie": f"sessionid={session}; csrftoken={csrf}"}
 
         def send_post():
@@ -12512,7 +12577,8 @@ def test_queued_staff_mutations_reauthorize_after_lock_release(tmp_path):
 
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
-    with rust_server(overrides={"BACKUP_PREFIX": str(backup_dir), "BACKUP_STORAGE": "LOCAL"}) as port:
+    with rust_server(overrides={"BACKUP_PREFIX": str(backup_dir), "BACKUP_STORAGE": "LOCAL",
+                                "MITTAB_ENV": "test-deployment"}) as port:
         # Seed a real local backup first so backup_restore::restore passes parse() and hits lock_round().
         prep_session = legacy_tab_session("queued-backup-maker")
         prep_headers = {"Cookie": f"sessionid={prep_session}; csrftoken={csrf}"}
@@ -12552,6 +12618,31 @@ def test_queued_staff_mutations_reauthorize_after_lock_release(tmp_path):
         assert (status, headers["Location"]) == (302, "/403/")
         assert School.objects.filter(pk=marker.pk).exists()
         assert School.objects.filter(pk=school.pk).exists()
+
+        teams = [Team.objects.create(name=f"Queued team {i}", seed=0, school=school) for i in range(2)]
+        for i, team in enumerate(teams):
+            team.debaters.add(Debater.objects.create(name=f"Queued speaker {i}", novice_status=0))
+        debate = Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1])
+        status, headers, _ = run_queued(
+            port, "queued-simulation", "/pairings/simulate_rounds/", {},
+            lambda u: u.groups.add(board_group),
+        )
+        assert (status, headers["Location"]) == (302, "/403/")
+        debate.refresh_from_db()
+        assert debate.victor == Round.NONE and not RoundStats.objects.exists()
+
+        # A password change invalidates an already queued Board session even
+        # when the user is still active and retains their Board membership.
+        Outround.objects.create(gov_team=teams[0], opp_team=teams[1], num_teams=2)
+        status, headers, body = run_queued(
+            port, "queued-board", "/apda-board/judges/", {"judge": judge.pk, "is_dino": "on"},
+            lambda u: get_user_model().objects.filter(pk=u.pk).update(password="!revoked"),
+            as_board=True,
+        )
+        assert (status, headers["Location"]) == (302, "/403/")
+        assert b"9.75" not in body
+        judge.refresh_from_db()
+        assert not judge.is_dino and judge.rank == Decimal("9.75")
 
 
 @pytest.mark.django_db(transaction=True)

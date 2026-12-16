@@ -167,13 +167,9 @@ async fn lock_id_write(
     headers: &HeaderMap,
 ) -> Result<sqlx::Transaction<'static, sqlx::MySql>, Box<Response>> {
     let mut db = app.db.begin().await.map_err(|_| Box::new(unavailable()))?;
-    board::lock_board(&mut db, actor)
+    board::lock_board(&mut db, app, actor, headers)
         .await
         .map_err(|error| Box::new(board::respond_error(actor, error, HOME)))?;
-    if let Err(error) = access::current_board(&mut db, app, actor, headers).await {
-        drop(db);
-        return Err(Box::new(error.response(app, headers).await));
-    }
     Ok(db)
 }
 

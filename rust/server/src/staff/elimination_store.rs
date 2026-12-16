@@ -61,6 +61,7 @@ impl From<BoardError> for Error {
         match error {
             BoardError::Conflict(message) => Self::Invalid(message),
             BoardError::Missing => Self::Missing,
+            BoardError::Denied => Self::Denied,
             BoardError::Closed | BoardError::Storage => Self::Database,
         }
     }

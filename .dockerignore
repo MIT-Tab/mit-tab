@@ -30,7 +30,6 @@ assets/webpack_bundles/
 !rust/server/src/
 !rust/server/src/**
 !rust/server/schema/
-!rust/server/schema/**
 !rust/server/templates/
 !rust/server/templates/**
 !rust/tabulation/
@@ -42,3 +41,10 @@ assets/webpack_bundles/
 !bin/
 !bin/start-server.sh
 !bin/collect-static.py
+# Keep local database exports out of allowed source/asset directories.
+**/*.sql
+**/*.sql.*
+**/*.dump
+**/*.dump.*
+**/.mittab-backup-*
+!rust/server/schema/0001_initial.sql

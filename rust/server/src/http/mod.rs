@@ -76,10 +76,12 @@ async fn shutdown() {
 }
 
 async fn health(axum::extract::State(app): axum::extract::State<App>) -> Response {
-    if sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&app.db)
-        .await
-        .is_ok()
+    if sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM tab_tabsettings WHERE `key` = 'cur_round' LIMIT 1",
+    )
+    .fetch_one(&app.db)
+    .await
+    .is_ok()
     {
         private((StatusCode::OK, "OK"))
     } else {
