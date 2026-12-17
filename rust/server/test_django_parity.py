@@ -52,6 +52,32 @@ PLACEMENTS = (
 API_PATHS = (COUNTS, DEBATERS, SCHOOLS, *PLACEMENTS)
 
 
+ROUND_LOCK_QUERY = "`key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE"
+
+
+def wait_for_lock_query(*fragments):
+    """Check for the blocked statement without fetching other sessions' SQL.
+
+    Other tests can be sending binary values on the same MySQL instance.
+    Keep the filtering and byte comparisons on the server and return one bit.
+    """
+    from time import monotonic, sleep
+
+    matches = " AND ".join("LOCATE(%s, CAST(INFO AS BINARY)) > 0" for _ in fragments)
+    query = (
+        "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST "
+        f"WHERE DB = DATABASE() AND ID <> CONNECTION_ID() AND {matches})"
+    )
+    deadline = monotonic() + 3
+    with connection.cursor() as cursor:
+        while monotonic() < deadline:
+            cursor.execute(query, fragments)
+            if cursor.fetchone()[0]:
+                return True
+            sleep(0.025)
+    return False
+
+
 def rust_binary():
     profile = os.environ.get("MITTAB_PARITY_PROFILE", "debug")
     assert profile in {"debug", "release"}
@@ -2040,22 +2066,13 @@ def test_native_single_and_panel_ballots_preserve_existing_results_on_invalid_in
         assert list(debate.roundstats_set.order_by("id").values_list("id", flat=True)) == prior_ids
 
         # Wait specifically on the debate row and then assign the restricted role.
-        from time import monotonic, sleep
         with ThreadPoolExecutor(max_workers=1) as executor:
             with transaction.atomic():
                 Round.objects.select_for_update().get(pk=debate.pk)
                 pending = executor.submit(post, panel, fields, session=queued)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "SELECT id FROM tab_round WHERE id" in row[7]
-                                      and "FOR UPDATE" in row[7] for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "The staff ballot did not reach the debate lock"
+                assert wait_for_lock_query("SELECT id FROM tab_round WHERE id", "FOR UPDATE"), (
+                    "The staff ballot did not reach the debate lock"
+                )
                 queued_user.groups.add(board_group)
             assert pending.result(timeout=6)[1]["Location"] == "/403/"
         assert list(debate.roundstats_set.order_by("id").values_list("id", flat=True)) == prior_ids
@@ -2240,23 +2257,13 @@ def test_native_judge_portal_availability_current_previous_and_reason_edits():
                            form={"csrfmiddlewaretoken": token, **fields})
 
         def post_during_board_change(url, fields):
-            from time import monotonic, sleep
-
             with ThreadPoolExecutor(max_workers=1) as executor:
                 with transaction.atomic():
                     TabSettings.objects.select_for_update().get(key="cur_round")
                     pending = executor.submit(post, url, fields, session=actor)
-                    deadline = monotonic() + 3
-                    while monotonic() < deadline:
-                        with connection.cursor() as cursor:
-                            cursor.execute("SHOW FULL PROCESSLIST")
-                            waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                          and "`key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE" in row[7]
-                                          for row in cursor.fetchall())
-                        if waiting:
-                            break
-                        sleep(0.025)
-                    assert waiting, "The judge portal write did not reach the tournament lock"
+                    assert wait_for_lock_query(ROUND_LOCK_QUERY), (
+                        "The judge portal write did not reach the tournament lock"
+                    )
                     queued_user.groups.add(board_group)
                 status, headers, response = pending.result(timeout=6)
             queued_user.groups.remove(board_group)
@@ -3586,7 +3593,6 @@ def test_browser_elimination_release_contract_matches_django():
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("backend", ("django", "rust"))
 def test_elimination_release_revalidates_staff_after_lock(backend):
-    from time import monotonic, sleep
     from django.contrib.sessions.models import Session
 
     staff = legacy_tab_session("release-staff-queued")
@@ -3613,17 +3619,9 @@ def test_elimination_release_revalidates_staff_after_lock(backend):
             with transaction.atomic():
                 TabSettings.objects.select_for_update().get(key="cur_round")
                 pending = pool.submit(post)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "tab_tabsettings" in row[7] and "cur_round" in row[7]
-                                      and "FOR UPDATE" in row[7] for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "Release request did not reach the tournament lock"
+                assert wait_for_lock_query("tab_tabsettings", "cur_round", "FOR UPDATE"), (
+                    "Release request did not reach the tournament lock"
+                )
                 Session.objects.filter(session_key=staff).delete()
             status, headers = pending.result(timeout=6)
         assert (status, headers["Location"]) == (302, "/403/")
@@ -4395,25 +4393,15 @@ def test_native_team_portal_locks_changes_at_first_pairing_and_protects_tab_scra
         assert post(path, fields)[1]["Location"] == path
         assert Scratch.objects.filter(team=team, judge=allowed, scratch_type=Scratch.TEAM_SCRATCH).exists()
         assert Scratch.objects.filter(pk=tab_scratch.id).exists()
-        from time import monotonic, sleep
-
         pending_actor = legacy_tab_session("team-portal-pending")
         pending_user = get_user_model().objects.get(username="team-portal-pending")
         with ThreadPoolExecutor(max_workers=1) as executor:
             with transaction.atomic():
                 TabSettings.objects.select_for_update().get(key="cur_round")
                 pending = executor.submit(post, path, {"action": "update_scratches"}, session=pending_actor)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "`key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE" in row[7]
-                                      for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "The portal update did not reach the tournament lock"
+                assert wait_for_lock_query(ROUND_LOCK_QUERY), (
+                    "The portal update did not reach the tournament lock"
+                )
                 pending_user.groups.add(board_group)
             queued = pending.result(timeout=6)
             assert queued[0] == 403 and b"Renamed Team" not in queued[2]
@@ -4718,22 +4706,13 @@ def test_native_registration_create_edit_privacy_and_delete():
         queued = legacy_tab_session("queued-registration-editor")
         queued_user = get_user_model().objects.get(username="queued-registration-editor")
         board_group = Group.objects.get(name="APDA Board")
-        from time import monotonic, sleep
         with ThreadPoolExecutor(max_workers=1) as executor:
             with transaction.atomic():
                 TabSettings.objects.select_for_update().get(key="cur_round")
                 pending = executor.submit(post, edit, update.items(), session=queued)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "`key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE" in row[7]
-                                      for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "The registration edit did not reach the tournament lock"
+                assert wait_for_lock_query(ROUND_LOCK_QUERY), (
+                    "The registration edit did not reach the tournament lock"
+                )
                 queued_user.groups.add(board_group)
             status, _, denied = pending.result(timeout=6)
         assert status == 403 and registration.email.encode() not in denied
@@ -5094,22 +5073,13 @@ def test_staff_registration_rejects_stale_and_paired_deletions():
         assert not RegistrationChangeLog.objects.filter(action="deleted").exists()
         history.delete()
 
-        from time import monotonic, sleep
         with ThreadPoolExecutor(max_workers=1) as executor:
             with transaction.atomic():
                 TabSettings.objects.select_for_update().get(key="cur_round")
                 pending = executor.submit(post, deletion)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "`key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE" in row[7]
-                                      for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "The registration delete did not reach the tournament lock"
+                assert wait_for_lock_query(ROUND_LOCK_QUERY), (
+                    "The registration delete did not reach the tournament lock"
+                )
                 queued.groups.add(board_group)
             status, _, body = pending.result(timeout=6)
         assert status == 403 and b"fixture-private" not in body
@@ -6553,26 +6523,14 @@ def test_judge_roster_forms_and_history_match_django(html_assets, subtests):
         assert not created.checkin_set.exists()
 
 
-def roster_request_waiting_for_lock(submit, change_role, *,
-                                    lock_query="`key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE"):
-    from time import monotonic, sleep
-
+def roster_request_waiting_for_lock(submit, change_role, *, lock_query=ROUND_LOCK_QUERY):
     with ThreadPoolExecutor(max_workers=1) as executor:
         with transaction.atomic():
             TabSettings.objects.select_for_update().get(key="cur_round")
             pending = executor.submit(submit)
-            deadline = monotonic() + 3
-            while monotonic() < deadline:
-                with connection.cursor() as cursor:
-                    cursor.execute("SHOW FULL PROCESSLIST")
-                    waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                  and lock_query in row[7]
-                                  for row in cursor.fetchall())
-                if waiting:
-                    break
-                sleep(0.025)
-            else:
-                pytest.fail("The roster request did not reach the transaction lock")
+            assert wait_for_lock_query(lock_query), (
+                "The roster request did not reach the transaction lock"
+            )
             change_role()
         return pending.result(timeout=6)
 
@@ -8383,23 +8341,13 @@ def test_native_roster_groups_change_members_atomically():
         flash(group_url, {**group_fields, "teams": f"0{teams[0].id}"}, "Error saving ranking group.", error=True)
         assert list(group.teams.all()) == teams[1:]
 
-        from time import monotonic, sleep
-
         with ThreadPoolExecutor(max_workers=1) as executor:
             with transaction.atomic():
                 TabSettings.objects.select_for_update().get(key="cur_round")
                 pending = executor.submit(post, group_url, {"_method": "DELETE"})
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "`key` = 'cur_round' ORDER BY id LIMIT 1 FOR UPDATE" in row[7]
-                                      for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "The membership mutation did not reach the tournament lock"
+                assert wait_for_lock_query(ROUND_LOCK_QUERY), (
+                    "The membership mutation did not reach the tournament lock"
+                )
                 staff_user.groups.add(board_group)
             assert pending.result(timeout=6)[1]["Location"] == "/403/"
         assert RankingGroup.objects.filter(pk=group.pk).exists()
@@ -10147,8 +10095,6 @@ def test_queued_roster_admin_edit_cannot_restore_deleted_object(model):
 @pytest.mark.parametrize("backend", ("django", "rust"))
 @pytest.mark.parametrize("revoked", (False, True))
 def test_queued_judge_deletion_checks_current_ballot_and_access(backend, revoked):
-    from time import monotonic, sleep
-
     staff = legacy_tab_session("judge-delete-queued")
     administrator = get_user_model().objects.get(username="judge-delete-queued")
     TabSettings.set("cur_round", 2)
@@ -10182,17 +10128,9 @@ def test_queued_judge_deletion_checks_current_ballot_and_access(backend, revoked
             with transaction.atomic():
                 Round.objects.select_for_update().get(pk=debate.pk)
                 pending = pool.submit(submit)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "tab_round" in row[7] and "FOR UPDATE" in row[7]
-                                      for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "Judge deletion did not reach the affected debate lock"
+                assert wait_for_lock_query("tab_round", "FOR UPDATE"), (
+                    "Judge deletion did not reach the affected debate lock"
+                )
                 if revoked:
                     administrator.groups.add(Group.objects.create(name="APDA Board"))
                 Round.objects.filter(pk=debate.pk).update(rfd="Updated private fixture comment")
@@ -10558,8 +10496,6 @@ def test_admin_opening_pairing_deletion_does_not_award_byes(backend):
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("backend", ("django", "rust"))
 def test_queued_pairing_edit_rejects_changed_board_membership(backend):
-    from time import monotonic, sleep
-
     staff = legacy_tab_session("pairing-change-queued")
     staff_user = get_user_model().objects.get(username="pairing-change-queued")
     TabSettings.set("cur_round", 2)
@@ -10582,17 +10518,9 @@ def test_queued_pairing_edit_rejects_changed_board_membership(backend):
             with transaction.atomic():
                 TabSettings.objects.select_for_update().get(key="cur_round")
                 pending = pool.submit(post)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        blocked = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "tab_tabsettings" in row[7] and "cur_round" in row[7]
-                                      and "FOR UPDATE" in row[7] for row in cursor.fetchall())
-                    if blocked:
-                        break
-                    sleep(0.025)
-                assert blocked, "The pairing edit did not reach the tournament lock"
+                assert wait_for_lock_query("tab_tabsettings", "cur_round", "FOR UPDATE"), (
+                    "The pairing edit did not reach the tournament lock"
+                )
                 staff_user.groups.add(Group.objects.create(name="APDA Board"))
             status, response_headers, body = pending.result(timeout=6)
         assert (status, response_headers["Location"]) == (302, "/403/")
@@ -10826,25 +10754,15 @@ def test_auth_admin_screens_and_mutations_match_django(html_assets, subtests):
         assert old_login[0] != 200
 
         # A request authenticated before a credential change must check it again after waiting.
-        from time import monotonic, sleep
-
         replacement = make_password("newer-staff-password")
         raced = {"password1": "stale-racing-password", "password2": "stale-racing-password"}
         with ThreadPoolExecutor(max_workers=1) as executor:
             with transaction.atomic():
                 user_model.objects.select_for_update().get(id=admin.id)
                 pending = executor.submit(submit, port, f"{users}{admin.id}/password/", raced, refreshed)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "SELECT id FROM auth_user WHERE is_superuser = TRUE ORDER BY id FOR UPDATE" in row[7]
-                                      for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "The account mutation did not reach the transaction lock"
+                assert wait_for_lock_query("SELECT id FROM auth_user WHERE is_superuser = TRUE ORDER BY id FOR UPDATE"), (
+                    "The account mutation did not reach the transaction lock"
+                )
                 user_model.objects.filter(id=admin.id).update(password=replacement)
             assert pending.result(timeout=6)[1]["Location"] == "/403/"
         admin.refresh_from_db()
@@ -10991,7 +10909,6 @@ def test_queued_django_user_edit_cannot_restore_deleted_user(edit):
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("backend", ("django", "rust"))
 def test_account_deletion_rechecks_revocation_after_dependency_wait(backend, html_assets):
-    from time import monotonic, sleep
     from django.contrib.sessions.models import Session
 
     staff = legacy_tab_session("waiting-scope-admin")
@@ -11022,17 +10939,9 @@ def test_account_deletion_rechecks_revocation_after_dependency_wait(backend, htm
             with transaction.atomic():
                 AuditEvent.objects.select_for_update().get(pk=audit.pk)
                 pending = pool.submit(submit)
-                deadline = monotonic() + 3
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        waiting = any(row[3] == connection.settings_dict["NAME"] and row[7]
-                                      and "tab_auditevent" in row[7] and "FOR UPDATE" in row[7]
-                                      for row in cursor.fetchall())
-                    if waiting:
-                        break
-                    sleep(0.025)
-                assert waiting, "Account deletion did not reach the dependency lock"
+                assert wait_for_lock_query("tab_auditevent", "FOR UPDATE"), (
+                    "Account deletion did not reach the dependency lock"
+                )
                 Session.objects.filter(session_key=staff).delete()
             assert pending.result(timeout=6) == (302, "/403/")
         assert user_model.objects.filter(pk=account.pk).exists()
@@ -12531,8 +12440,6 @@ def test_native_staff_invite_tokens_invalidate_on_account_changes(html_assets):
 
 @pytest.mark.django_db(transaction=True)
 def test_queued_staff_mutations_reauthorize_after_lock_release(tmp_path):
-    from time import monotonic, sleep
-
     TabSettings.set("cur_round", 2)
     TabSettings.set("tot_rounds", 5)
     TabSettings.set("pairing_released", 0)
@@ -12557,21 +12464,9 @@ def test_queued_staff_mutations_reauthorize_after_lock_release(tmp_path):
             with transaction.atomic():
                 TabSettings.objects.select_for_update().get(key="cur_round")
                 pending = pool.submit(send_post)
-                deadline = monotonic() + 3
-                blocked = False
-                while monotonic() < deadline:
-                    with connection.cursor() as cursor:
-                        cursor.execute("SHOW FULL PROCESSLIST")
-                        blocked = any(
-                            row[3] == connection.settings_dict["NAME"] and row[7]
-                            and "tab_tabsettings" in row[7] and "cur_round" in row[7]
-                            and "FOR UPDATE" in row[7]
-                            for row in cursor.fetchall()
-                        )
-                    if blocked:
-                        break
-                    sleep(0.025)
-                assert blocked, f"Queued mutation {path} did not reach cur_round lock"
+                assert wait_for_lock_query("tab_tabsettings", "cur_round", "FOR UPDATE"), (
+                    f"Queued mutation {path} did not reach cur_round lock"
+                )
                 revoke_fn(user)
             return pending.result(timeout=6)
 
