@@ -21,6 +21,10 @@ services:
     scope: RUN_TIME
     type: SECRET
     value: ""
+  - key: MITTAB_SIGNING_KEY
+    scope: RUN_TIME
+    type: SECRET
+    value: ""
   - key: BACKUP_STORAGE
     scope: RUN_TIME
     value: S3

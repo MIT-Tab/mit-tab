@@ -116,6 +116,7 @@ pub struct Config {
     pub db: MySqlConnectOptions,
     pub pool: PoolConfig,
     pub django_secret: Option<String>,
+    pub signing_key: Option<String>,
     pub backups: Backups,
 }
 
@@ -166,11 +167,16 @@ impl Config {
         let django_secret = env::var("MITTAB_DJANGO_SECRET_KEY")
             .ok()
             .filter(|key| !key.is_empty());
+        let signing_key = non_empty(&mut |name| env::var(name).ok(), "MITTAB_SIGNING_KEY");
+        if signing_key.as_ref().is_some_and(|key| key.len() < 32) {
+            return Err("MITTAB_SIGNING_KEY must contain at least 32 bytes");
+        }
         Ok(Self {
             listen,
             db,
             pool,
             django_secret,
+            signing_key,
             backups: Backups {
                 host,
                 port,

@@ -54,6 +54,7 @@ Restart the server after changing Rust code or compiled templates.
 | `MYSQL_SSL_CA` / `MYSQL_CA_CERT` / `MYSQL_SSL_FILENAME` | `tmp/digitalocean-db-ca.pem` | TLS CA bundle required for non-loopback MySQL hosts (`VerifyIdentity`). `bin/start-server.sh` materializes `MYSQL_CA_CERT` or bootstraps managed `*.db.ondigitalocean.com` CAs when no explicit CA is configured. |
 | `MITTAB_STATIC_ROOT` | `staticfiles` | Directory served at `/static/` |
 | `MITTAB_WEBPACK_STATS` | `webpack-stats.json` | Webpack manifest read for asset tags |
+| `MITTAB_SIGNING_KEY` | private Django key if supplied, otherwise random per process | Stable key for native form revisions and notices. Use a separate high-entropy secret of at least 32 bytes per tournament. This key does not enable Django session authentication. |
 | `MITTAB_DJANGO_SECRET_KEY` | unset | Optional key for reading legacy Django-signed cookies and invite links during cutover (see Cutover and rollback) |
 | `MITTAB_DISABLE_ORIGIN_CACHE` | `0` | Set to `1` to bypass the in-process public page cache |
 | `MITTAB_SHARED_PUBLIC_CACHE` | `1` | Emits `Cache-Control: public, max-age=10, s-maxage=10, must-revalidate` and `Vary: Cookie` on anonymous public HTML GET/HEAD 200 responses; set to `0` to send `private, no-store` |
@@ -64,6 +65,13 @@ Restart the server after changing Rust code or compiled templates.
 | `TAB_PASSWORD`, `ENTRY_PASSWORD`, `BOARD_PASSWORD` | unset | Initial passwords used by `mittab-server init` |
 
 ## Containers and deployment
+
+Set `MITTAB_PUBLIC_URL` to the tournament's HTTPS origin. For email, supply
+`AWS_SES_ACCESS_KEY_ID` and `AWS_SES_SECRET_ACCESS_KEY` together, plus
+`AWS_SES_SESSION_TOKEN` for temporary credentials. When S3 uses a custom
+endpoint such as DigitalOcean Spaces, the mailer never reuses the generic
+storage credentials. With standard AWS endpoints the generic AWS credential
+pair remains a fallback if both dedicated SES keys are absent.
 
 - `Dockerfile` builds frontend assets (Node 22), collects static files
   (including Django admin assets), compiles `mittab-server --release --locked`,

@@ -71,6 +71,37 @@ fn env_value(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
+fn ses_credentials(
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<(String, String, Option<String>)> {
+    // Hosted tournaments put their Spaces credentials in the generic AWS
+    // variables. Never sign SES requests with a storage provider's keys or
+    // combine half of one credential pair with half of another.
+    let custom_storage = get("BACKUP_STORAGE").is_some_and(|value| value.trim() == "S3")
+        && get("BACKUP_S3_ENDPOINT").is_some();
+    match (
+        get("AWS_SES_ACCESS_KEY_ID"),
+        get("AWS_SES_SECRET_ACCESS_KEY"),
+    ) {
+        (Some(key), Some(secret)) => {
+            let mut token = get("AWS_SES_SESSION_TOKEN");
+            if token.is_none()
+                && !custom_storage
+                && get("AWS_ACCESS_KEY_ID").is_none_or(|id| id == key)
+            {
+                token = get("AWS_SESSION_TOKEN");
+            }
+            Some((key, secret, token))
+        }
+        (None, None) if !custom_storage => Some((
+            get("AWS_ACCESS_KEY_ID")?,
+            get("AWS_SECRET_ACCESS_KEY")?,
+            get("AWS_SESSION_TOKEN"),
+        )),
+        _ => None,
+    }
+}
+
 static SERVICE: LazyLock<Option<Mailer>> = LazyLock::new(Mailer::from_env);
 
 pub fn service() -> Option<&'static Mailer> {
@@ -86,16 +117,8 @@ impl Mailer {
         {
             return None;
         }
-        let key = env_value("AWS_SES_ACCESS_KEY_ID").or_else(|| env_value("AWS_ACCESS_KEY_ID"))?;
-        let secret = env_value("AWS_SES_SECRET_ACCESS_KEY")
-            .or_else(|| env_value("AWS_SECRET_ACCESS_KEY"))?;
-        let aws = AwsHttp::new(
-            key,
-            secret,
-            env_value("AWS_SESSION_TOKEN"),
-            region.clone(),
-            "ses",
-        )?;
+        let (key, secret, token) = ses_credentials(env_value)?;
+        let aws = AwsHttp::new(key, secret, token, region.clone(), "ses")?;
         let endpoint = env_value("MITTAB_SES_ENDPOINT")
             .unwrap_or_else(|| format!("https://email.{region}.amazonaws.com"));
         let endpoint = aws_http::https_endpoint(&endpoint)?;
@@ -271,7 +294,35 @@ fn host_matches_allowlist(host: &str, allowlist: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::host_matches_allowlist;
+    use super::{host_matches_allowlist, ses_credentials};
+
+    #[test]
+    fn email_never_uses_spaces_credentials_or_mixed_pairs() {
+        let mut env = std::collections::HashMap::from([
+            ("AWS_ACCESS_KEY_ID", "storage"),
+            ("AWS_SECRET_ACCESS_KEY", "storage-secret"),
+            ("AWS_SESSION_TOKEN", "storage-token"),
+        ]);
+        let read = |vars: &std::collections::HashMap<&str, &str>| {
+            ses_credentials(|key| vars.get(key).map(|value| (*value).to_owned()))
+        };
+        assert_eq!(read(&env).unwrap().2.as_deref(), Some("storage-token"));
+        env.insert("AWS_SES_ACCESS_KEY_ID", "mail");
+        assert!(read(&env).is_none());
+        env.remove("AWS_SES_ACCESS_KEY_ID");
+        env.insert("BACKUP_STORAGE", "S3");
+        env.insert("BACKUP_S3_ENDPOINT", "https://nyc3.digitaloceanspaces.com");
+        assert!(read(&env).is_none());
+        env.insert("AWS_SES_SECRET_ACCESS_KEY", "mail-secret");
+        assert!(read(&env).is_none());
+        env.insert("AWS_SES_ACCESS_KEY_ID", "mail");
+        assert_eq!(
+            read(&env),
+            Some(("mail".into(), "mail-secret".into(), None))
+        );
+        env.insert("AWS_SES_SESSION_TOKEN", "mail-token");
+        assert_eq!(read(&env).unwrap().2.as_deref(), Some("mail-token"));
+    }
 
     #[test]
     fn allowed_hosts_matches_exact_subdomain_and_rejects_untrusted_hosts() {

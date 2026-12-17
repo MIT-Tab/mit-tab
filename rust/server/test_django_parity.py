@@ -95,6 +95,10 @@ def rust_server(session_key_configured=True, overrides=None):
         "MITTAB_RUST_LISTEN": "127.0.0.1:0",
         "AWS_SES_ACCESS_KEY_ID": "",
         "AWS_SES_SECRET_ACCESS_KEY": "",
+        "AWS_SES_REGION": "us-east-1",
+        "AWS_SES_CONFIGURATION_SET": "",
+        "AWS_SES_SESSION_TOKEN": "",
+        "MITTAB_SIGNING_KEY": "",
         "AWS_ACCESS_KEY_ID": "",
         "AWS_SECRET_ACCESS_KEY": "",
         "AWS_SESSION_TOKEN": "",
@@ -881,6 +885,7 @@ def rust_command(command, database, *, tab_password=None, overrides=None, args=(
         "ENTRY_PASSWORD": "synthetic-test-entry",
         "BOARD_PASSWORD": "synthetic-test-board",
         "TOURNAMENT_NAME": "",
+        "MITTAB_SIGNING_KEY": "",
         **(overrides or {}),
     }
     return subprocess.run(
@@ -1067,6 +1072,38 @@ def test_native_staff_login_honors_csrf_role_and_session_revocation():
         status, headers, _ = request(port, COUNTS, cookie=first.value)
         assert status == 200  # A revoked session sees only the anonymous response.
         assert "Location" not in headers
+
+
+@pytest.mark.django_db(transaction=True)
+def test_form_key_survives_restart_without_enabling_django_sessions():
+    database = connection.settings_dict["NAME"]
+    invalid = rust_command("migrate", database, overrides={"MITTAB_SIGNING_KEY": "fixture-short"})
+    assert invalid.returncode != 0 and "MITTAB_SIGNING_KEY" in invalid.stderr
+    assert "fixture-short" not in invalid.stderr
+    assert rust_command("migrate", database).returncode == 0
+    TabSettings.set("cur_round", 1)
+    school = School.objects.create(name="Restart College")
+    registration = Registration.objects.create(school=school, email="restart@example.test")
+    path = f"/registration/{registration.herokunator_code}/"
+    cookie = legacy_tab_session("legacy-staff")
+
+    def revision(key):
+        with rust_server(session_key_configured=False, overrides={
+            "MITTAB_SIGNING_KEY": key, "MITTAB_SCHOOL_DIRECTORY_URL": "",
+        }) as port:
+            status, _, page = request(port, path)
+            assert status == 200
+            return re.search(rb'name="revision" value="([^"]+)"', page).group(1)
+
+    first = revision("a" * 64)
+    assert revision("a" * 64) == first
+    assert revision("b" * 64) != first
+    registration.email = "changed@example.test"
+    registration.save()
+    assert revision("a" * 64) != first
+    with rust_server(session_key_configured=False, overrides={"MITTAB_SIGNING_KEY": "a" * 64}) as port:
+        status, headers, _ = request(port, COUNTS, cookie=cookie)
+        assert status == 303 and headers["Location"] == "/public/login/"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -4498,8 +4535,50 @@ def test_team_portal_html_matches_django(html_assets, subtests):
         compare(path, {"action": "update_name", "name": "Closed name change", "csrfmiddlewaretoken": "a" * 32})
 
 
+def valid_fixture_signature(handler, body, service, region, token=None):
+    """Verify the actual HTTP request independently of the Rust signer."""
+    from hmac import compare_digest
+    from botocore.auth import S3SigV4Auth, SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    timestamp = handler.headers.get("x-amz-date", "")
+    if not re.fullmatch(r"\d{8}T\d{6}Z", timestamp):
+        return False
+    scope = f"fixture-access/{timestamp[:8]}/{region}/{service}/aws4_request"
+    match = re.fullmatch(
+        rf"AWS4-HMAC-SHA256 Credential={re.escape(scope)},\s*"
+        r"SignedHeaders=([a-z0-9;-]+),\s*Signature=([0-9a-f]{64})",
+        handler.headers.get("Authorization", ""),
+    )
+    if not match or handler.headers.get("x-amz-security-token") != token:
+        return False
+    names = match[1].split(";")
+    required = {"host", "x-amz-date"}
+    if token:
+        required.add("x-amz-security-token")
+    if service == "s3":
+        required.add("x-amz-content-sha256")
+        if handler.headers.get("x-amz-content-sha256") != sha256(body).hexdigest():
+            return False
+    if not required.issubset(names) or any(name not in handler.headers for name in names):
+        return False
+    request_to_verify = AWSRequest(
+        method=handler.command,
+        url=f'http://{handler.headers["Host"]}{handler.path}',
+        data=body,
+        headers={name: handler.headers[name] for name in names},
+    )
+    request_to_verify.context["timestamp"] = timestamp
+    signer = S3SigV4Auth if service == "s3" else SigV4Auth
+    auth = signer(Credentials("fixture-access", "fixture-secret", token), service, region)
+    canonical = auth.canonical_request(request_to_verify)
+    expected = auth.signature(auth.string_to_sign(request_to_verify, canonical), request_to_verify)
+    return compare_digest(match[2], expected)
+
+
 @contextmanager
-def mock_registration_directory(deliveries=None, rejected=()):
+def mock_registration_directory(deliveries=None, rejected=(), *, rosters=None):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -4508,6 +4587,7 @@ def mock_registration_directory(deliveries=None, rejected=()):
             data = {
                 "/api/schools/all/": [{"id": 71, "name": "North Institute"}],
                 "/api/debaters/71/": [{"apda_id": 8101, "name": "Test First", "novice_status": 1}],
+                **{f"/api/debaters/{school}/": roster for school, roster in (rosters or {}).items()},
             }
             if self.path not in data:
                 self.send_error(404)
@@ -4516,11 +4596,11 @@ def mock_registration_directory(deliveries=None, rejected=()):
 
         def do_POST(self):
             if self.path == "/v2/email/outbound-emails" and deliveries is not None:
-                signature = self.headers.get("Authorization", "")
-                if not signature.startswith("AWS4-HMAC-SHA256 Credential=fixture-access/") or "/ses/aws4_request" not in signature:
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if not valid_fixture_signature(self, raw, "ses", "us-east-1"):
                     self.send_error(403)
                     return
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                body = json.loads(raw)
                 deliveries.append(body)
                 if any(address in rejected for address in body["Destination"]["ToAddresses"]):
                     self.send_error(400)
@@ -8180,9 +8260,7 @@ def mock_backup_objects():
             self.wfile.write(body)
 
         def signed(self, data=b""):
-            auth = self.headers.get("Authorization", "")
-            return ("Credential=fixture-access/" in auth and "/s3/aws4_request" in auth
-                    and self.headers.get("x-amz-content-sha256") == sha256(data).hexdigest())
+            return valid_fixture_signature(self, data, "s3", "fixture-1", "temporary-token")
 
         def do_PUT(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -8229,6 +8307,33 @@ def mock_backup_objects():
 
 
 @pytest.mark.django_db(transaction=True)
+def test_storage_rejection_prevents_tournament_reset():
+    staff = legacy_tab_session("backup-rejected-staff")
+    TabSettings.set("cur_round", 3)
+    school = School.objects.create(name="Original school")
+    team = Team.objects.create(name="Original team", school=school, seed=0)
+    judge = Judge.objects.create(name="Original judge", rank=4)
+    scratch = Scratch.objects.create(team=team, judge=judge, scratch_type=Scratch.TAB_SCRATCH)
+    with mock_backup_objects() as (endpoint, objects, received), rust_server(overrides={
+        "BACKUP_STORAGE": "S3", "BACKUP_PREFIX": "example/backups", "BACKUP_BUCKET": "fixture-bucket",
+        "BACKUP_S3_ENDPOINT": endpoint, "AWS_ACCESS_KEY_ID": "fixture-access",
+        "AWS_SECRET_ACCESS_KEY": "wrong-storage-key", "BACKUP_S3_REGION": "fixture-1",
+        "AWS_SESSION_TOKEN": "temporary-token",
+    }) as port:
+        csrf = "d" * 32
+        status, _, body = request(
+            port, "/pairing/start_tourny/", method="POST",
+            extra_headers={"Cookie": f"sessionid={staff}; csrftoken={csrf}"},
+            form={"csrfmiddlewaretoken": csrf, "confirm": "on", "revision": "initial"},
+        )
+        assert status == 503
+        assert b"wrong-storage-key" not in body and b"Original judge" not in body
+        assert any(method == "PUT" for method, _ in received) and not objects
+    assert TabSettings.get("cur_round", use_cache=False) == 3
+    assert Scratch.objects.filter(pk=scratch.pk, team=team, judge=judge).exists()
+
+
+@pytest.mark.django_db(transaction=True)
 def test_native_signed_s3_backups_page_through_objects():
     from urllib.parse import quote
 
@@ -8239,6 +8344,7 @@ def test_native_signed_s3_backups_page_through_objects():
         "BACKUP_STORAGE": "S3", "BACKUP_PREFIX": "example/backups", "BACKUP_BUCKET": "fixture-bucket",
         "BACKUP_S3_ENDPOINT": endpoint, "AWS_ACCESS_KEY_ID": "fixture-access",
         "AWS_SECRET_ACCESS_KEY": "fixture-secret", "BACKUP_S3_REGION": "fixture-1",
+        "AWS_SESSION_TOKEN": "temporary-token",
     }) as port:
         status, headers, body = request(port, listing, cookie=staff)
         assert status == 200 and b"No backups found" in body, body

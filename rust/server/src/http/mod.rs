@@ -46,7 +46,14 @@ pub async fn serve(config: Config, db: MySqlPool) -> Result<(), &'static str> {
             != Ok("0"),
         cache_revalidate_window: Duration::from_millis(cache_revalidate_ms),
         backups: Arc::new(config.backups),
-        admin_notice_key: Arc::new(admin::html::notice_key(config.django_secret.as_deref())?),
+        // A stable form key allows in-flight edits to survive a restart
+        // without opting into acceptance of legacy Django sessions.
+        admin_notice_key: Arc::new(admin::html::notice_key(
+            config
+                .signing_key
+                .as_deref()
+                .or(config.django_secret.as_deref()),
+        )?),
         django_secret: config.django_secret.map(Arc::from),
     });
     eprintln!(
