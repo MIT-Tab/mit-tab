@@ -175,7 +175,7 @@ jobs:
           file: ./cov-web.xml
   lint:
     docker:
-      - image: cimg/python:3.10.16-node
+      - image: cimg/python:3.10.16-browsers
         environment:
           MYSQL_HOST: 127.0.0.1
           MYSQL_PASSWORD: secret
@@ -239,6 +239,17 @@ jobs:
             cargo build --locked --manifest-path "$manifest" -p mittab-server
             ./node_modules/.bin/webpack --config webpack.config.js --mode production
             MITTAB_FAKE_WEBPACK_LOADER=1 uv run --frozen pytest --cov=mittab --cov-report xml:cov-parity.xml rust/server/test_django_parity.py
+      - browser-tools/install-chrome
+      - browser-tools/install-chromedriver
+      - run:
+          name: Run the Chrome workflows against the Rust server
+          command: |
+            uv run --frozen python bin/collect-static.py assets staticfiles
+            MITTAB_FAKE_WEBPACK_LOADER=0 uv run --frozen python -m pytest \
+              -p rust.server.browser_tests --junitxml=test-reports/rust-browser.xml mittab/libs/tests/web/
+          no_output_timeout: 20m
+      - store_test_results:
+          path: test-reports
       - codecov/upload:
           file: ./cov-parity.xml
   docs:
@@ -303,7 +314,12 @@ jobs:
           command: |
             set -euo pipefail
             docker run --rm mittab:test mittab-server --version
-            docker run --rm mittab:test sh -c '! command -v python && ! command -v node'
+            docker run --rm mittab:test sh -ec '
+              test "$(id -u)" != 0
+              test -w mittab/backups && test -w tmp
+              test -z "$(find . -type f \( -name "*.sql" -o -name "*.sql.*" -o -name "*.dump" -o -name "*.dump.*" -o -name ".env" \) -print -quit)"
+              ! command -v python && ! command -v node
+            '
             docker run --rm mittab:test sh -ec '
               openssl version | awk "{ split(\$2, v, \".\"); if (v[1] + 0 < 3 || (v[1] + 0 == 3 && v[2] + 0 < 5)) exit 1 }"
             '
@@ -317,7 +333,8 @@ jobs:
             done
             for attempt in 1 2; do
               docker run -d --name mittab-web --network container:mittab-mysql \
-                -e MYSQL_PASSWORD=fixture-mysql -e TAB_PASSWORD=fixture-tab-password mittab:test
+                -e MITTAB_ENV=production -e MYSQL_PASSWORD=fixture-mysql \
+                -e TAB_PASSWORD=fixture-tab-password mittab:test
               curl -fsS --retry 30 --retry-all-errors --retry-delay 1 http://127.0.0.1:18000/healthz
               curl -fsS http://127.0.0.1:18000/public/ | grep -F 'MIT-TAB'
               curl -fsS http://127.0.0.1:18000/static/webpack_bundles/main.css > /dev/null

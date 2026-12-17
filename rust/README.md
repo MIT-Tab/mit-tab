@@ -163,4 +163,11 @@ DJANGO_SETTINGS_MODULE=mittab.settings uv run --frozen python -m rust.tabulation
 cargo build --locked --manifest-path rust/Cargo.toml -p mittab-server
 npm exec -- webpack --config webpack.config.js --mode production
 MITTAB_FAKE_WEBPACK_LOADER=1 uv run --frozen pytest rust/server/test_django_parity.py
+uv run --frozen python bin/collect-static.py assets staticfiles
+MITTAB_FAKE_WEBPACK_LOADER=0 uv run --frozen python -m pytest -p rust.server.browser_tests mittab/libs/tests/web/
 ```
+
+The last command needs Chrome and ChromeDriver. Django creates the disposable
+fixtures and checks the database while Chrome talks to Rust. The browser
+tests use a local school directory, temporary backup storage and no outgoing
+mail. Omit `-p rust.server.browser_tests` to run the Django reference suite.

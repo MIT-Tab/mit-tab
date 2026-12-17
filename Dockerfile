@@ -18,6 +18,7 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && awk '/^(django|asgiref|sqlparse|tzdata)==/' /tmp/static-requirements.txt > /tmp/static-django.txt \
     && /root/.local/bin/uv pip install --system --no-deps -r /tmp/static-django.txt
 COPY --from=assets /build/assets ./assets
+COPY --from=assets /build/webpack-stats.json ./
 COPY bin/collect-static.py ./bin/
 RUN python bin/collect-static.py assets staticfiles
 
@@ -49,7 +50,7 @@ RUN apt-get update \
 WORKDIR /var/www/tab
 COPY --from=rust-build /build/rust/target/release/mittab-server /usr/local/bin/mittab-server
 COPY --from=collected-static /build/staticfiles ./staticfiles
-COPY --from=assets /build/webpack-stats.json ./
+COPY --from=collected-static /build/webpack-stats.json ./
 COPY rust/server/DJANGO-LICENSE /usr/share/doc/mittab/django-LICENSE
 COPY bin/start-server.sh ./bin/start-server.sh
 USER mittab

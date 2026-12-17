@@ -492,6 +492,28 @@ def test_admin_template_sources_match_locked_django():
         assert snapshot.read_bytes() == Path(template.origin.name).read_bytes(), snapshot
 
 
+def test_release_rejects_missing_and_stale_webpack_bundles(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "bin" / "collect-static.py"
+    source, target = tmp_path / "assets", tmp_path / "staticfiles"
+    (source / "webpack_bundles").mkdir(parents=True)
+    (tmp_path / "webpack-stats.json").write_text(json.dumps({
+        "status": "done",
+        "chunks": {"main": ["main.js"], "registrationPortal": ["registration.js"]},
+    }))
+    (source / "webpack_bundles" / "main.js").write_text("main")
+    command = [sys.executable, script, source, target]
+    missing = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert missing.returncode and "Missing webpack asset: webpack_bundles/registration.js" in missing.stderr
+
+    registration = Path("webpack_bundles/registration.js")
+    (source / registration).write_text("new")
+    (target / registration).write_text("old")
+    # collectstatic skips existing files with a newer mtime.
+    os.utime(source / registration, (1, 1))
+    stale = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert stale.returncode and "Stale webpack asset: webpack_bundles/registration.js" in stale.stderr
+
+
 @pytest.mark.django_db(transaction=True)
 def test_rust_serves_the_django_static_bytes(tmp_path):
     root = Path(__file__).resolve().parents[2]

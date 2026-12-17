@@ -11,7 +11,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from mittab.apps.registration.models import Registration
-from mittab.apps.tab.models import Debater, School, Team
+from mittab.apps.tab.models import Debater, School, TabSettings, Team
 
 
 @override_settings(WEBPACK_LOADER={"DEFAULT": {
@@ -19,8 +19,17 @@ from mittab.apps.tab.models import Debater, School, Team
     "BUNDLE_DIR_NAME": "webpack_bundles/",
 }})
 class RegistrationStatusWebTestCase(StaticLiveServerTestCase):
+    roster = [
+        {"id": 100, "name": "Speaker 0", "is_novice": True},
+        {"id": 101, "name": "Speaker 1", "status": "Varsity"},
+        {"id": 102, "name": "New Novice", "novice_status": 1},
+        {"id": 103, "name": "New Varsity", "is_novice": False},
+    ]
+
     def setUp(self):
         super().setUp()
+        # Registration saves lock the initialized tournament's round.
+        TabSettings.set("cur_round", 1)
         school = School.objects.create(name="Status U", apda_id=123)
         registration = Registration.objects.create(
             school=school, email="contact@example.com"
@@ -37,16 +46,10 @@ class RegistrationStatusWebTestCase(StaticLiveServerTestCase):
             )
             team.debaters.add(debater)
             self.debaters.append(debater)
-        roster = [
-            {"id": 100, "name": "Speaker 0", "is_novice": True},
-            {"id": 101, "name": "Speaker 1", "status": "Varsity"},
-            {"id": 102, "name": "New Novice", "novice_status": 1},
-            {"id": 103, "name": "New Varsity", "is_novice": False},
-        ]
         for patcher in (
             mock.patch("mittab.apps.registration.services.fetch_remote_schools", return_value=[]),
             mock.patch("mittab.apps.registration.views.requests.get",
-                       return_value=mock.Mock(status_code=200, json=lambda: roster)),
+                       return_value=mock.Mock(status_code=200, json=lambda: self.roster)),
             mock.patch("mittab.apps.registration.services.fetch_private_debater_emails",
                        return_value={}),
             mock.patch("mittab.apps.registration.emails.EmailService"),
@@ -86,6 +89,10 @@ class RegistrationStatusWebTestCase(StaticLiveServerTestCase):
         Select(self._field("novice_status", "two")).select_by_value("0")
         self._submit()
         self.wait.until(lambda _: "saved=1" in self.driver.current_url)
+        self.assertFalse(self.driver.execute_script("""
+            return Object.keys(sessionStorage).some(key =>
+                key.startsWith("mittab:registration-draft:edit:"));
+        """))
         for debater in self.debaters:
             debater.refresh_from_db()
             self.assertEqual(debater.novice_status, Debater.VARSITY)
@@ -117,9 +124,27 @@ class RegistrationStatusWebTestCase(StaticLiveServerTestCase):
         Select(self._field("novice_status")).select_by_value("0")
         # pagehide writes the draft immediately, without waiting for debounce.
         self.driver.execute_script("window.dispatchEvent(new Event('pagehide'))")
+        revisioned = self.driver.find_elements(By.NAME, "revision")
+        if revisioned:
+            local, session = self.driver.execute_script("""
+                return [JSON.stringify(localStorage), JSON.stringify(sessionStorage)];
+            """)
+            self.assertNotIn(self.path.split("/")[-2], local + session)
+            self.assertNotIn("mittab:registration-draft:", local)
+            self.assertIn("mittab:registration-draft:edit:", session)
+            self.assertNotIn("csrfmiddlewaretoken", session)
         self.driver.refresh()
         self._wait_for_roster()
         self.assertEqual(self._field("novice_status").get_attribute("value"), "0")
+        if revisioned:
+            # A concurrent change invalidates the older draft even if the
+            # school and the two speakers still match.
+            self.debaters[0].email = "revised@example.com"
+            self.debaters[0].save()
+            self.driver.refresh()
+            self._wait_for_roster()
+            self.assertEqual(self._field("novice_status").get_attribute("value"), "1")
+            self.assertEqual(self._field("email").get_attribute("value"), "revised@example.com")
 
     def test_local_school_draft_restores_manual_status(self):
         school = self.debaters[0].school

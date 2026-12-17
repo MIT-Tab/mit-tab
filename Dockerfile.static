@@ -17,6 +17,7 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && awk '/^(django|asgiref|sqlparse|tzdata)==/' /tmp/static-requirements.txt > /tmp/static-django.txt \
     && /root/.local/bin/uv pip install --system --no-deps -r /tmp/static-django.txt
 COPY --from=assets /build/assets ./assets
+COPY --from=assets /build/webpack-stats.json ./
 COPY bin/collect-static.py ./bin/
 RUN python bin/collect-static.py assets staticfiles
 

@@ -703,34 +703,40 @@ const initNewDebaterSelect = () => {
   observer.observe($mainSchool[0], { childList: true });
 };
 
-// Unsaved progress is kept in localStorage per page so a reload, crash, or
-// closed tab doesn't lose the custom schools, debaters, and rows entered.
-const draftKey = () => `${DRAFT_KEY_PREFIX}${window.location.pathname}`;
+// An edit URL contains a bearer code. Keep edits in this tab only, keyed by
+// the opaque form revision so a later server update invalidates the draft.
+const draftKey = (revision) =>
+  `${DRAFT_KEY_PREFIX}${revision ? `edit:${revision}` : window.location.pathname}`;
 
-const readDraft = () => {
+const readDraft = (revision) => {
   try {
-    return JSON.parse(window.localStorage.getItem(draftKey()) || "null");
+    const storage = revision ? window.sessionStorage : window.localStorage;
+    return JSON.parse(storage.getItem(draftKey(revision)) || "null");
   } catch (error) {
     return null;
   }
 };
 
-const writeDraft = (draft) => {
+const writeDraft = (draft, revision) => {
   try {
-    window.localStorage.setItem(draftKey(), JSON.stringify(draft));
+    const storage = revision ? window.sessionStorage : window.localStorage;
+    storage.setItem(draftKey(revision), JSON.stringify(draft));
   } catch (error) {
     // storage may be full or blocked; autosave is best-effort
   }
 };
 
 const clearAllDrafts = () => {
-  try {
-    Object.keys(window.localStorage)
-      .filter((key) => key.startsWith(DRAFT_KEY_PREFIX))
-      .forEach((key) => window.localStorage.removeItem(key));
-  } catch (error) {
-    // ignore blocked storage
-  }
+  ["localStorage", "sessionStorage"].forEach((name) => {
+    try {
+      const storage = window[name];
+      Object.keys(storage)
+        .filter((key) => key.startsWith(DRAFT_KEY_PREFIX))
+        .forEach((key) => storage.removeItem(key));
+    } catch (error) {
+      // A blocked storage area must not prevent clearing the other.
+    }
+  });
 };
 
 const getSubformIndex = (subformEl) => {
@@ -768,6 +774,7 @@ const serializeDraft = (formEl) => {
       (el) =>
         el.name &&
         el.name !== "csrfmiddlewaretoken" &&
+        el.name !== "revision" &&
         !MANAGEMENT_FIELD_RE.test(el.name) &&
         el.type !== "submit" &&
         el.type !== "button",
@@ -806,6 +813,7 @@ const restoreDraftForms = (draft, maxTeams) => {
 };
 
 const restoreDraftField = (formEl, [name, value, checked]) => {
+  if (name === "revision" || name === "csrfmiddlewaretoken") return;
   const elements = formEl.querySelectorAll(`[name="${CSS.escape(name)}"]`);
   elements.forEach((el) => {
     /* eslint-disable no-param-reassign */
@@ -882,16 +890,20 @@ const initDraftAutosave = ($root, maxTeams) => {
     clearAllDrafts();
     return;
   }
-  // Edit links carry a registration code. Keep their form values in the tab.
-  if (formEl.elements.namedItem("revision")) return;
+  const revisionField = formEl.elements.namedItem("revision");
+  const revision = revisionField?.value;
+  if (revisionField && !revision) return;
   // A re-rendered submission already carries the user's latest values.
   const draft = formEl.hasAttribute("data-registration-bound")
     ? null
-    : readDraft();
+    : readDraft(revision);
   if (draft) {
     restoreDraft(formEl, draft, maxTeams);
   }
-  saveDraftNow = () => writeDraft(serializeDraft(formEl));
+  saveDraftNow = () => {
+    if (revision && saveDraftTimer === null) return;
+    writeDraft(serializeDraft(formEl), revision);
+  };
   $root.on("input change", "[data-registration-form]", scheduleDraftSave);
   window.addEventListener("pagehide", () => saveDraftNow());
 };
