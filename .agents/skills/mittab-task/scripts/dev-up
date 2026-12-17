@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
-# Usage: dev-up [--fresh] [--empty]
-# Starts webpack --watch + runserver for this worktree in the background and returns once the
-# site answers. First run creates the worktree's DB, migrates, and loads a populated tournament
-# (mittab/apps/tab/fixtures/testing_db.json). Login: tab / password.
-#   --fresh  drop and rebuild this worktree's dev DB
-#   --empty  start from initialize_tourney (no teams/judges) instead of the fixture
+# Usage: dev-up [--fresh] [--empty] [--django]
+# Starts webpack --watch + the Rust server (or Django with --django) for this worktree in the
+# background and returns once the site answers. First run creates the worktree's DB, migrates,
+# and loads a populated tournament (mittab/apps/tab/fixtures/testing_db.json). Login: tab / password.
+#   --fresh   drop and rebuild this worktree's dev DB
+#   --empty   start from initialize_tourney (no teams/judges) instead of the fixture
+#   --django  start Django's runserver instead of the Rust runtime
 . "$(dirname "$0")/_env.sh"
 cd "$MT_ROOT"
 set -uo pipefail
 
 fresh=0
 empty=0
+django=0
 for arg in "$@"; do
   case "$arg" in
     --fresh) fresh=1 ;;
     --empty) empty=1 ;;
+    --django) django=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -54,24 +57,63 @@ while ! uv run python -c 'import socket, sys; s = socket.socket(); s.bind(("127.
 done
 echo "$port" >"$MT_STATE/port"
 
+runtime="rust"
+server_bin=""
+static_root=""
+if [ "$django" = 1 ]; then
+  runtime="django"
+else
+  cargo build --locked --manifest-path rust/Cargo.toml -p mittab-server >>"$setup_log" 2>&1 || fail "$setup_log"
+  server_bin="${CARGO_TARGET_DIR:-$MT_ROOT/rust/target}/debug/mittab-server"
+  "$server_bin" init >>"$setup_log" 2>&1 || fail "$setup_log"
+  ./node_modules/.bin/webpack --config webpack.config.js --mode development >>"$setup_log" 2>&1 || fail "$setup_log"
+  admin_static="$(uv run python -c 'from pathlib import Path; from django.contrib import admin; print(Path(admin.__file__).parent / "static" / "admin")')" || fail "$setup_log"
+  static_root="$MT_STATE/static"
+  rm -rf "$static_root"
+  mkdir -p "$static_root"
+  for path in "$MT_ROOT"/assets/*; do
+    ln -s "$path" "$static_root/"
+  done
+  ln -s "$admin_static" "$static_root/admin"
+fi
+
 started="$(date +%s)"
 # Python's process/session API works on Linux and macOS without GNU setsid/nohup.
-uv run python - "$MT_STATE" "$port" <<'PYTHON'
+uv run python - "$MT_STATE" "$port" "$runtime" "$server_bin" "$static_root" <<'PYTHON'
 import os
 import subprocess
 import sys
 from pathlib import Path
+
 state = Path(sys.argv[1])
+port = sys.argv[2]
+runtime = sys.argv[3]
+server_bin = sys.argv[4]
+static_root = sys.argv[5]
+
+if runtime == "django":
+    server_cmd = ["uv", "run", "python", "manage.py", "runserver", f"127.0.0.1:{port}"]
+    server_env = {**os.environ, "NODE_ENV": "development", "DEBUG": "1", "SILK_ENABLED": "0"}
+else:
+    server_cmd = [server_bin, "serve"]
+    server_env = {
+        **os.environ,
+        "MITTAB_ENV": os.environ.get("MITTAB_ENV", "development"),
+        "MITTAB_RUST_LISTEN": f"127.0.0.1:{port}",
+        "MITTAB_STATIC_ROOT": static_root,
+    }
+
 commands = {
-    "webpack": ["./node_modules/.bin/webpack", "--config", "webpack.config.js", "--watch"],
-    "server": ["uv", "run", "python", "manage.py", "runserver", f"127.0.0.1:{sys.argv[2]}"],
+    "webpack": (
+        ["./node_modules/.bin/webpack", "--config", "webpack.config.js", "--mode", "development", "--watch"],
+        {**os.environ, "NODE_ENV": "development"},
+    ),
+    "server": (server_cmd, server_env),
 }
-for name, command in commands.items():
+for name, (command, env) in commands.items():
     with (state / f"{name}.log").open("w") as log:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                   start_new_session=True,
-                                   env={**os.environ, "NODE_ENV": "development", "DEBUG": "1",
-                                        "SILK_ENABLED": "0"})
+                                   start_new_session=True, env=env)
     (state / f"{name}.pid").write_text(str(process.pid))
 PYTHON
 
@@ -83,7 +125,7 @@ for _ in $(seq 1 120); do
   fi
   code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/" || true)"
   if [ "$stats_ready" = 1 ] && [[ $code =~ ^(200|302)$ ]]; then
-    echo "dev server: http://127.0.0.1:$port  (login tab / password)"
+    echo "dev server ($runtime): http://127.0.0.1:$port  (login tab / password)"
     echo "DB: $MYSQL_DATABASE   logs: $MT_STATE/server.log, $MT_STATE/webpack.log   stop: dev-down"
     exit 0
   fi

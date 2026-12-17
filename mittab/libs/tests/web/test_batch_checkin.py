@@ -1,10 +1,12 @@
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.sessions.models import Session
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
+from django.db import connection
 from django.test import override_settings
 from django.urls import reverse
 from selenium import webdriver
@@ -156,7 +158,16 @@ class BatchCheckinWebTestCase(StaticLiveServerTestCase):
     def test_expired_session_html_does_not_show_success(self):
         # Expire the actual browser session on the server, retaining its stale cookie.
         session_key = self.driver.get_cookie(settings.SESSION_COOKIE_NAME)["value"]
-        Session.objects.filter(session_key=session_key).delete()
+        if session_key.startswith("r_"):
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE mittab_rust_session SET expires_at = UTC_TIMESTAMP(6) "
+                    "WHERE token_hash = %s",
+                    [sha256(session_key.encode()).digest()],
+                )
+                self.assertEqual(cursor.rowcount, 1)
+        else:
+            Session.objects.get(session_key=session_key).delete()
         self._click_toggle(1)
         self.wait.until(lambda _: "could not be confirmed" in self._status())
         self.assertFalse(self._toggle(1).is_selected())
