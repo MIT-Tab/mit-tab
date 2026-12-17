@@ -1,10 +1,29 @@
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    http::{StatusCode, Uri, header},
+    routing::get,
+};
 
 use super::App;
 
+// Django's APPEND_SLASH accepted this long-standing staff bookmark. Redirect
+// reads to the canonical route so its normal access checks still run.
+async fn pairing_status_redirect(uri: Uri) -> impl axum::response::IntoResponse {
+    let mut location = String::from("/pairings/status/");
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(header::LOCATION, location)],
+    )
+}
+
 pub(super) fn build(app: App) -> Router {
+    let api_access =
+        axum::middleware::from_fn_with_state(app.clone(), crate::auth::access::public_api);
     Router::new()
-        .route("/healthz", get(super::health))
         .route("/api/debater-counts", get(crate::public::api::counts))
         .route(
             "/api/new-debater-data",
@@ -36,10 +55,13 @@ pub(super) fn build(app: App) -> Router {
             "/api/import-results",
             get(crate::public::live_results::import),
         )
-        .route_layer(axum::middleware::from_fn_with_state(
-            app.clone(),
-            crate::auth::access::public_api,
-        ))
+        .route_layer(api_access.clone())
+        .route(
+            "/healthz",
+            get(super::health)
+                .route_layer(api_access)
+                .route_layer(axum::middleware::from_fn(super::bound_health_probe)),
+        )
         .merge(
             Router::new()
                 .route("/", get(crate::public::home::index))
@@ -259,6 +281,7 @@ pub(super) fn build(app: App) -> Router {
                     "/judges/speaker-points/",
                     get(crate::staff::judge_report::page),
                 )
+                .route("/pairings/status", get(pairing_status_redirect))
                 .route("/pairings/status/", get(crate::staff::pairing::status))
                 .route("/round/{round}/", get(crate::staff::pairing::previous))
                 .route(

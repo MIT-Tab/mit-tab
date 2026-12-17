@@ -109,19 +109,30 @@ tooling.
    Use the same revision for the web and static components. The standalone
    DigitalOcean template targets `master` after merge. Set both GitHub branch
    fields to the candidate branch for staging. Supply the database cluster,
-   database name and user, tab password, bucket and storage credentials through
-   the platform. The template uses the app ID for new backup prefixes. Preserve
+   database name and user, tab password, signing key, bucket and storage
+   credentials through the platform. Keep the signing key consistent across
+   replicas and releases so open registration edits survive a restart.
+   The template uses the app ID for new backup prefixes. Preserve
    the existing tournament-specific prefix on upgrades so prior backups remain
    reachable. Limit storage credentials to that tournament.
+   When a separate deployment service generates the app spec, check its
+   runtime variables too. In particular, configure a trusted MySQL CA,
+   `MITTAB_SIGNING_KEY`, and the tournament's canonical `MITTAB_PUBLIC_URL`.
+   The managed-host certificate bootstrap is for compatibility with existing
+   installations and trusts the certificate chain returned at startup.
 2. For a Django cutover, finish migrations through `tab.0059_bulkcheckinchange`
    and `registration.0008_registration_schedule_eastern_time`. Stop writes,
    take a private restorable snapshot and retain the previous release. Keep
    database exports outside the checkout, build context and CI artifacts.
 3. Start the image. Its entrypoint runs `init` under a database lock and
    preserves existing users and tournament data. Check `/healthz` for HTTP 200.
-   A database with only the schema and no current round returns HTTP 503.
+   The probe returns HTTP 503 if the current round is missing or invalid,
+   or if the database fails to respond within two seconds.
    Verify staff sign-in, current pairings, public visibility and static assets.
-   In staging, create and restore a backup and verify the roster and results.
+   Readiness does not test provider permissions. In staging, create, list,
+   download and restore a backup, then verify the roster, scratches and
+   results. If email is enabled, confirm delivery to a controlled address
+   and check that the links point to the intended tournament.
 4. Leave `MITTAB_DJANGO_SECRET_KEY` unset unless the tournament used a private
    Django key. Never configure the public default from `mittab/settings.py`.
    Without a private key, staff must sign in again and old Django invite links

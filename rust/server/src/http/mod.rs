@@ -12,6 +12,8 @@ use crate::{
     admin,
     backups::Backups,
     config::Config,
+    db::settings::Settings,
+    domain::setting_key::CUR_ROUND,
     http::support::{private, unavailable},
     integrations::telemetry,
 };
@@ -82,16 +84,22 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+// A session lookup can stall before the probe itself reaches the database.
+async fn bound_health_probe(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    tokio::time::timeout(Duration::from_secs(2), next.run(request))
+        .await
+        .unwrap_or_else(|_| unavailable())
+}
+
 async fn health(axum::extract::State(app): axum::extract::State<App>) -> Response {
-    if sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM tab_tabsettings WHERE `key` = 'cur_round' LIMIT 1",
-    )
-    .fetch_one(&app.db)
-    .await
-    .is_ok()
-    {
-        private((StatusCode::OK, "OK"))
-    } else {
-        unavailable()
+    let Ok(mut db) = app.db.acquire().await else {
+        return unavailable();
+    };
+    match Settings::load(&mut db, &[CUR_ROUND]).await {
+        Ok(settings) if settings.integer(CUR_ROUND, 0) > 0 => private((StatusCode::OK, "OK")),
+        _ => unavailable(),
     }
 }

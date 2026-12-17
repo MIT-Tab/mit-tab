@@ -241,7 +241,7 @@ fn entry_ballot_route(request: &Request) -> bool {
         .get::<MatchedPath>()
         .map(MatchedPath::as_str)
     {
-        Some("/pairings/status/" | "/round/{round}/") => {
+        Some("/pairings/status" | "/pairings/status/" | "/round/{round}/") => {
             matches!(request.method(), &Method::GET | &Method::HEAD)
         }
         Some("/round/{round}/result/" | "/round/{round}/result/{count}/") => matches!(

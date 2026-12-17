@@ -597,6 +597,13 @@ def test_board_api_reads_fail_closed_before_and_after_access_opens():
             elif phase == "outrounds exist":
                 Round.objects.filter(round_number=5).update(victor=Round.UNKNOWN)
                 Outround.objects.create(gov_team=first, opp_team=second, num_teams=2)
+            for path in ("/healthz", "/pairings/status", "/pairings/status/"):
+                for method in ("GET", "HEAD"):
+                    status, headers, _ = request(port, path, cookie=cookie, method=method)
+                    assert status == (403 if phase == "below threshold" else 302)
+                    assert headers["cache-control"] == "private, no-store"
+                    if status == 302:
+                        assert headers["Location"] == "/403/"
             for path in API_PATHS:
                 expected = tab_client.get(path)
                 status, headers, body = request(port, path, cookie=cookie)
@@ -854,6 +861,30 @@ def compare_import(port, client, *, ready):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_pairing_status_bookmark_preserves_query_and_requires_login():
+    path = "/pairings/status?round=1&view=a%2Fb"
+    client = Client()
+    with rust_server() as port:
+        expected = client.get(path)
+        status, headers, _ = request(port, path)
+        assert status == expected.status_code == 302
+        assert headers["Location"] == expected["Location"] == "/public/login/?next=/pairings/status"
+        cookie = legacy_tab_session("status-staff")
+        client.cookies["sessionid"] = cookie
+        expected = client.get(path)
+        status, headers, _ = request(port, path, cookie=cookie)
+        assert status == expected.status_code == 301
+        assert headers["Location"] == expected["Location"] == "/pairings/status/?round=1&view=a%2Fb"
+        assert request(port, path, cookie=cookie, method="POST")[0] == 405
+        client.force_login(get_user_model().objects.create_user(username="entry"))
+        entry = client.cookies["sessionid"].value
+        status, headers, _ = request(port, path, cookie=entry, method="HEAD")
+        assert status == 301 and headers["Location"] == "/pairings/status/?round=1&view=a%2Fb"
+        status, headers, _ = request(port, path, cookie=entry, method="POST")
+        assert status == 405 or (status == 302 and headers["Location"] == "/403/")
+
+
+@pytest.mark.django_db(transaction=True)
 def test_superuser_setup_gate_precedes_api_reads():
     user = get_user_model().objects.create_superuser(username="tab-test", password="synthetic")
     client = Client()
@@ -892,6 +923,34 @@ def rust_command(command, database, *, tab_password=None, overrides=None, args=(
         [binary, command, *args], env=environment, capture_output=True, text=True, timeout=30,
         check=False,
     )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_readiness_requires_a_usable_round_and_recovers_after_a_stalled_query():
+    assert rust_command("migrate", connection.settings_dict["NAME"]).returncode == 0
+    get_user_model().objects.create_superuser(username="probe", password="fixture-password")
+    TabSettings.set("start_tournament_wizard_completed", 1)
+    with rust_server(overrides={"MITTAB_DATABASE_POOL_SIZE": "1"}) as port:
+        row = TabSettings.objects.create(key="cur_round", value=0)
+        TabSettings.objects.create(key="cur_round", value=2)
+        assert request(port, "/healthz")[0] == 503
+        row.value_string = "invalid"
+        row.save()
+        assert request(port, "/healthz")[0] == 503
+        row.value_string = "3"
+        row.save()
+        assert request(port, "/healthz")[0] == 200
+        session = load_cookies(sign_in(port, "probe", "fixture-password")[1])["sessionid"].value
+        for cookie in (None, session):
+            with connection.cursor() as cursor:
+                cursor.execute("LOCK TABLES tab_tabsettings WRITE")
+                try:
+                    # Bound both the session lookup and the readiness query
+                    # before the HTTP client's five-second timeout.
+                    assert request(port, "/healthz", cookie=cookie)[0] == 503
+                finally:
+                    cursor.execute("UNLOCK TABLES")
+            assert request(port, "/healthz", cookie=cookie)[0] == 200
 
 
 @pytest.mark.django_db(transaction=True)
