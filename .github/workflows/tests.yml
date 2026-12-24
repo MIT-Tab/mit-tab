@@ -1,0 +1,71 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+# A new push to a pull request replaces its older run. Every master commit is still tested.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write # Codecov accepts this instead of a stored token.
+
+env:
+  MITTAB_DB_HOST: 127.0.0.1
+  MYSQL_PASSWORD: secret
+  MITTAB_INITIALIZE_ARGS: --skip-backups
+
+jobs:
+  backend:
+    name: Backend tests (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: views
+            paths: mittab/libs/tests/views
+          - part: everything else
+            paths: mittab --ignore=mittab/libs/tests/views --ignore=mittab/libs/tests/web
+    env:
+      MITTAB_FAKE_WEBPACK_LOADER: '1'
+      MITTAB_SKIP_ASSET_BUILD: '1'
+      MITTAB_TEST_SHARED_MYSQL: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: uv run --frozen ./bin/setup password
+      - run: uv run --frozen pytest -n 4 --dist worksteal --durations=20 --cov=mittab --cov-report xml:cov.xml ${{ matrix.paths }}
+      - uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
+        continue-on-error: true # A Codecov outage must not fail the tests.
+        with:
+          files: cov.xml
+          disable_search: true
+          use_oidc: true
+
+  browser:
+    name: Browser tests
+    runs-on: ubuntu-24.04
+    env:
+      # Browser layout tests need the bundles built below.
+      MITTAB_FAKE_WEBPACK_LOADER: '0'
+      MITTAB_SKIP_WEBPACK_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - parallel:
+          - uses: ./.github/actions/setup
+          - uses: ./.github/actions/bundles
+            with:
+              mode: development
+      - run: uv run --frozen ./bin/setup password
+      - run: uv run --frozen pytest -n 3 --durations=20 --cov=mittab --cov-report xml:cov.xml mittab/libs/tests/web/
+      - uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
+        continue-on-error: true # A Codecov outage must not fail the tests.
+        with:
+          files: cov.xml
+          disable_search: true
+          use_oidc: true
