@@ -52,7 +52,7 @@ Stop with `"$S/dev-down"`.
 
 `"$S/shot" [--login] [--mobile] [--full] [--wait CSS] [--click CSS]
 [--element CSS] [--js JS] PATH OUT.png [PATH OUT.png ...]` captures pages.
-Save PR images to `docs/img/<slug>/`; run separately for mobile and desktop.
+Capture desktop and mobile separately under `.pr-screenshots/` at the worktree root.
 Selenium Manager finds/downloads Chrome and its driver on first use (network
 required). Install Chrome's system libraries for your platform if it cannot start.
 `MT_CHROME_LIBS` can point to an optional local Linux library directory.
@@ -61,15 +61,24 @@ Skip dev server/screenshots for changes without visible UI.
 
 ## PR
 
-Commit the implementation. For UI screenshots run
-`"$S/pr-images" docs/img/<slug>/*.png`; it commits those images, pushes, and prints
-commit-pinned Markdown image links. Otherwise push with `git push -u origin HEAD`.
-Write the PR body to a file and run:
+Commit the implementation and push with `git push -u origin HEAD`. Describe the
+change, validation and limitations in a body file and set `body` to its path.
+For visible changes, include the tested commit SHA and attach reviewed fixture
+screenshots directly. Omit the attachment flags for non-UI work.
+Keep review images out of Git. Reserve `docs/img/` for published documentation.
 
 ```bash
 gh pr create -R MIT-Tab/mit-tab --base master --head "$(git branch --show-current)" \
-  --title "..." --body-file <file>
+  --title "..." --body-file "$body" \
+  --attach .pr-screenshots/desktop.png --attach .pr-screenshots/mobile.png
 ```
+
+For an existing PR, use `gh pr edit NUMBER -R MIT-Tab/mit-tab --attach FILE` for
+missing images. Verify the saved PR body, including after an upload error, as
+a partial upload can still create the PR. Retry only missing files. For a large
+review, put representative views in the body and use `gh pr comment --attach`
+for other requested images (50 files per command). If the CLI lacks `--attach`,
+use the GitHub web uploader or report the missing evidence.
 
 ## CI: detach once and end the turn
 
