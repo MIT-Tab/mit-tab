@@ -136,3 +136,7 @@ typings/
 
 .vscode/
 /loadtest/
+
+# Local PR evidence
+/.pr-screenshots/
+/docs/pr-images/
