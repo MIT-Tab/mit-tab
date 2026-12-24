@@ -1,0 +1,84 @@
+name: Rust
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+# A new push to a pull request replaces its older run. Every master commit is still tested.
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Only master saves the compiled dependencies. Pull requests can read master's cache.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/master' }}
+  MYSQL_HOST: 127.0.0.1
+  MYSQL_PASSWORD: secret
+
+jobs:
+  checks:
+    name: Rust formatting, lint, and tabulation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - parallel:
+          - uses: ./.github/actions/setup
+          - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --manifest-path rust/Cargo.toml --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: ${{ env.SAVE_CACHE }}
+      - run: cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
+      - run: cargo test --locked --workspace --all-targets --manifest-path rust/Cargo.toml
+      - run: uv run --frozen python -m rust.tabulation.compare_with_django
+        env:
+          DJANGO_SETTINGS_MODULE: mittab.settings
+
+  parity:
+    name: Rust server matches Django
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # Codecov accepts this instead of a stored token.
+    steps:
+      - uses: actions/checkout@v4
+      - parallel:
+          - uses: ./.github/actions/setup
+          - uses: ./.github/actions/rust-server
+          - uses: ./.github/actions/bundles
+            with:
+              mode: production
+      # More processes than this overload the runner and trip the server's two-second request limit.
+      - run: uv run --frozen pytest -n 3 --cov=mittab --cov-report xml:cov-parity.xml rust/server/test_django_parity.py
+        env:
+          MITTAB_FAKE_WEBPACK_LOADER: '1'
+      - uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
+        continue-on-error: true # A Codecov outage must not fail the tests.
+        with:
+          files: cov-parity.xml
+          disable_search: true
+          use_oidc: true
+
+  browser:
+    name: Chrome workflows on the Rust server
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - parallel:
+          - uses: ./.github/actions/setup
+          - uses: ./.github/actions/rust-server
+          - uses: ./.github/actions/bundles
+            with:
+              mode: production
+      - run: |
+          uv run --frozen python bin/collect-static.py assets staticfiles
+          uv run --frozen python -m pytest -n 3 -p rust.server.browser_tests mittab/libs/tests/web/
+        env:
+          MITTAB_FAKE_WEBPACK_LOADER: '0'
