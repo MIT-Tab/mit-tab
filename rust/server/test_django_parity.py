@@ -10773,6 +10773,40 @@ def test_django_admin_overlapping_elimination_adds_are_serialized():
     assert Outround.objects.filter(gov_team=gov).count() == 1
 
 
+@pytest.mark.django_db(transaction=True)
+def test_admin_header_change_password_link_serves_own_password_form(html_assets):
+    session = legacy_tab_session("own-password-admin")
+    admin = get_user_model().objects.get(username="own-password-admin")
+    TabSettings.set("cur_round", 2)
+    TabSettings.set("tot_rounds", 1)
+    school = School.objects.create(name="Own password")
+    gov, opp = [Team.objects.create(name=name, school=school, seed=0) for name in ("Own Gov", "Own Opp")]
+    Round.objects.create(round_number=1, gov_team=gov, opp_team=opp, victor=Round.GOV)
+    csrf = "a" * 32
+    path = "/admin/password_change/"
+
+    with rust_server(overrides=html_assets) as port:
+        status, _, body = request(port, "/admin/", cookie=session)
+        assert status == 200
+        assert f'href="{path}"'.encode() in body
+        status, _, body = request(port, path, cookie=session)
+        assert status == 200
+        assert b'name="password1"' in body and b"own-password-admin" in body
+        assert request(port, path)[1]["Location"] == f"/public/login/?next={path}"
+        assert request(port, path, method="POST", cookie=session,
+                       form={"password1": "own-new-password-1", "password2": "own-new-password-1"})[0] == 403
+        status, headers, _ = request(
+            port, path, method="POST",
+            form={"csrfmiddlewaretoken": csrf, "password1": "own-new-password-1",
+                  "password2": "own-new-password-1"},
+            extra_headers={"Cookie": f"sessionid={session}; csrftoken={csrf}"},
+        )
+        assert status == 302
+        assert headers["Location"].startswith(f"/admin/auth/user/{admin.id}/change/")
+    admin.refresh_from_db()
+    assert admin.check_password("own-new-password-1")
+
+
 def admin_delete_proof(body):
     return re.search(rb'name="mittab_delete_scope" value="([a-f0-9]{64})"', body)[1].decode()
 
