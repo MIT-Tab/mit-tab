@@ -277,4 +277,5 @@ class PairingARoundTestCase(BaseWebTestCase):
             if result_data.get("speaks"):
                 self.browser.fill(f"{position}_speaks", result_data["speaks"])
 
+        self.browser.execute_script("window.leaving = true")
         self.browser.find_by_xpath("//*[@value='Save']").first.click()

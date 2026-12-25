@@ -51,8 +51,8 @@ class BaseWebTestCase(LiveServerTestCase):
     def _wait(self):
         """Wait until the page has finished loading."""
         WebDriverWait(self.browser.driver, 30, poll_frequency=0.05).until(
-            lambda driver: driver.execute_script("return document.readyState")
-            == "complete"
+            lambda driver: driver.execute_script(
+                "return document.readyState === 'complete' && !window.leaving")
         )
 
     def _login(self):
