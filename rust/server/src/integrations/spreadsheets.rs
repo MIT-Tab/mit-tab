@@ -289,7 +289,7 @@ fn read_xlsx_streaming(input: &[u8]) -> Result<Rows, &'static str> {
         if total_declared > MAX_DECODED_TEXT as u64 {
             return Err(TOO_MUCH_TEXT);
         }
-        let normalized = normalize_zip_path(entry.name());
+        let normalized = normalize_zip_path(&entry.name().map_err(|_| UNREADABLE)?);
         entries_by_path.entry(normalized).or_insert(index);
     }
 
@@ -977,6 +977,25 @@ mod tests {
             assert_eq!(read[0], (1, vec!["school".into(), "id".into()]));
             assert_eq!(read[1].1, rows[0]);
             assert_eq!(read[2].1, rows[1]);
+        }
+    }
+
+    #[test]
+    fn xlsx_reader_rejects_damaged_files_and_files_that_are_not_zips() {
+        let rows = vec![vec!["Example School".into(), "17".into()]];
+        let file = write(Format::Xlsx, &["school", "id"], &rows, true).unwrap();
+        assert!(read(Format::Xlsx, &file).is_ok());
+
+        // A changed byte inside the first entry, which starts after its 30-byte header and name.
+        let mut changed = file.clone();
+        changed[30 + usize::from(file[26]) + 8] ^= 0xff;
+        for damaged in [
+            &changed,
+            &file[..file.len() / 2],
+            b"school,id\nExample School,17\n",
+            b"",
+        ] {
+            assert_eq!(read(Format::Xlsx, damaged), Err(UNREADABLE));
         }
     }
 
