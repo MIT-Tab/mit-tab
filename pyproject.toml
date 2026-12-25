@@ -35,9 +35,9 @@ dev = [
   "pylint==3.3.9",
   "pylint-django==2.8.0",
   "pytest==9.0.3",
-  "pytest-circleci-parallelized==0.0.4",
   "pytest-cov==4.1.0",
   "pytest-django==4.8.0",
+  "pytest-xdist==3.8.0",
   "selenium==4.49.0",
   "splinter==0.21.0",
 ]
