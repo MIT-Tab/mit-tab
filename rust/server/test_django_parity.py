@@ -4285,13 +4285,13 @@ def test_pairing_history_skips_automatic_changes_and_keeps_manual_ones(html_asse
     for index, source in enumerate((7, None, ["admin scores"], {"source": "admin scores"})):
         record({"source": source}, f"Hidden odd source {index}")
     # A manual kind counts for the judge markers even when its snapshot came from an automatic step.
-    for kind, names in (
-        (AuditEvent.MANUAL_JUDGE_ASSIGN, {"assigned_judge": judges[1].name}),
-        (AuditEvent.MANUAL_JUDGE_REMOVE, {"removed_judge": judges[1].name}),
-        (AuditEvent.MANUAL_CHAIR_CHANGE, {"old_chair": judges[0].name, "new_chair": judges[1].name}),
-    ):
-        record({"source": "staff pairing"}, "Hidden manual kind", kind=kind, **names)
+    record({"source": "staff pairing"}, "Hidden manual kind", kind=AuditEvent.MANUAL_JUDGE_ASSIGN,
+           assigned_judge=judges[1].name)
     for pairing in (live, outround):
+        # Without a snapshot, a manual kind lists the names it recorded.
+        AuditEvent.record(pairing, AuditEvent.MANUAL_JUDGE_REMOVE, actor, changes={"removed_judge": "Kept removed judge"})
+        AuditEvent.record(pairing, AuditEvent.MANUAL_CHAIR_CHANGE, actor, changes={
+            "old_chair": "Kept old chair", "new_chair": "Kept new chair"})
         AuditEvent.record(pairing, AuditEvent.MANUAL_JUDGE_ASSIGN, actor, changes={
             "assigned_judge": judges[2].name, "public": [{"source": "admin scores"}]})
         AuditEvent.record(pairing, AuditEvent.EDIT, actor, changes={"public": "admin scores"})
