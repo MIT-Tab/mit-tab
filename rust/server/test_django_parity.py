@@ -315,6 +315,52 @@ def test_public_rankings_html_matches_django_bytes(html_assets, include_speaks):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_public_speaker_rankings_leave_out_teams_that_opted_out(html_assets):
+    TabSettings.set("cur_round", 2)
+    TabSettings.set("start_tournament_wizard_completed", 1)
+    school = School.objects.create(name="Example School")
+    teams = [Team.objects.create(name=f"{name} Team", school=school, seed=0)
+             for name in ("First", "Private", "Third", "Fourth")]
+    debates = [Round.objects.create(round_number=1, gov_team=gov, opp_team=opp, victor=Round.GOV)
+               for gov, opp in (teams[:2], teams[2:])]
+    for index, team in enumerate(teams):
+        for division, status in (("Varsity", 0), ("Novice", 1)):
+            debater = Debater.objects.create(name=f"{division} {team.name}", novice_status=status)
+            team.debaters.add(debater)
+            RoundStats.objects.create(round=debates[index // 2], debater=debater, speaks=30 - index, ranks=1)
+    solo = Debater.objects.create(name="Varsity Without Team", novice_status=0)
+    RoundStats.objects.create(round=debates[0], debater=solo, speaks=31, ranks=1)
+    # Two public teams and the speaker without a team outrank or follow the private team.
+    # A limit of three shows whether its speakers still use up places.
+    for slug in ("team", "varsity", "novice"):
+        PublicDisplaySetting.objects.create(slug=slug, label=slug, display_type=PublicDisplaySetting.RANKING,
+                                            is_enabled=True, round_number=1, include_speaks=True, max_visible=3)
+    staff = Client()
+    staff.force_login(get_user_model().objects.create_superuser(username="opt-out-staff"))
+
+    with rust_server(overrides=html_assets) as port:
+        def ranking(path):
+            caches["public"].clear()
+            _, _, body = request(port, path)
+            assert_html_bytes(body, Client().get(path).content)
+            return re.findall(r"<tr>\s*<td>(\d+)</td>\s*<td>([^<]*)</td>", body.decode())
+
+        assert ranking("/public/speaker-rankings/") == [
+            ("1", "Varsity Without Team"), ("2", "Varsity First Team"), ("3", "Varsity Private Team"),
+            ("1", "Novice First Team"), ("2", "Novice Private Team"), ("3", "Novice Third Team"),
+        ]
+        Team.objects.filter(name="Private Team").update(ranking_public=False)
+        assert [place for place, _ in ranking("/public/team-rankings/")] == ["1", "2", "3"]
+        assert ranking("/public/speaker-rankings/") == [
+            ("1", "Varsity Without Team"), ("2", "Varsity First Team"), ("3", "Varsity Third Team"),
+            ("1", "Novice First Team"), ("2", "Novice Third Team"), ("3", "Novice Fourth Team"),
+        ]
+        session = staff.cookies["sessionid"].value
+        for path in ("/team/rank/", "/debater/rank/"):
+            assert b"Private Team" in request(port, path, cookie=session)[2]
+
+
+@pytest.mark.django_db(transaction=True)
 def test_backup_listing_html_matches_django_bytes(html_assets, tmp_path):
     from mittab.libs.backup import get_metadata
 
