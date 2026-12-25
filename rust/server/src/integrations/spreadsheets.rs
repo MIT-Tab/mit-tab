@@ -1019,6 +1019,14 @@ mod tests {
     }
 
     #[test]
+    fn whole_numbers_in_excel_cells_stay_whole() {
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>17</v></c><c r="B1"><v>2.5</v></c></row></sheetData></worksheet>"#;
+        let shared = r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#;
+        let file = build_custom_xlsx("xl/data.xml", "xl/strings.xml", shared, sheet);
+        assert_eq!(read(Format::Xlsx, &file).unwrap()[0].1, ["17", "2.5"]);
+    }
+
+    #[test]
     fn xlsx_streaming_reader_blocks_rich_text_char_ref_and_remapped_bombs() {
         let big_run = "A".repeat(64 * 1024);
         let shared_strings = format!(

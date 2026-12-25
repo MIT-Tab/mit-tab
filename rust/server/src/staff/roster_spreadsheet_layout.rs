@@ -500,9 +500,70 @@ mod tests {
     }
 
     #[test]
+    fn old_template_headers_and_unnamed_columns_find_their_place() {
+        let old = &[
+            &[
+                "Team Name",
+                "School (Protection this team is taking)",
+                "Hybrid School (leave column empty for non-hybrids)",
+                "Seed (half, full, free, or leave blank)",
+                "Debater 1 Name",
+                "D1 Varsity/Novice Status (use V or N)",
+                "Debater 1 ID",
+                "Debater 2 Name",
+                "D2 Varsity/Novice Status (use V or N)",
+                "Debater 2 ID",
+            ][..],
+            &["One", "NU", "", "", "Alice", "N", "12", "Bob", "V", "45"],
+        ];
+        let expected = [
+            "One", "NU", "", "", "Alice", "N", "", "12", "Bob", "V", "", "45",
+        ];
+        let team = configure(Roster::Teams, rows(old), 0).unwrap();
+        assert_eq!(team.rows[0].1, expected);
+        let bare = configure(Roster::Teams, rows(&[&expected]), 0).unwrap();
+        assert_eq!(bare.rows[0].1, expected);
+        // One wrong value must not reorder the columns, or the error would name the wrong cell.
+        let mut typo = expected;
+        typo[3] = "top";
+        let bare = configure(Roster::Teams, rows(&[&typo]), 0).unwrap();
+        assert_eq!(bare.rows[0].1, typo);
+        let room = configure(
+            Roster::Rooms,
+            rows(&[&["Rank", "Place"], &["9", "Hall"]]),
+            0,
+        );
+        assert_eq!(room.unwrap().rows[0].1, ["Hall", "9"]);
+        // The header finds the email column even when the address has a typo.
+        let judges: [&[&[&str]]; 2] = [
+            &[
+                &["R1", "Affiliation", "Rank", "Email address", "Judge"],
+                &["yes", "NU", "5", "jamie.example.test", "Jamie"],
+            ],
+            // A label nobody knows still counts as a school when the columns are in template order.
+            &[
+                &["Judge", "Email", "Rank", "Club", "Available"],
+                &["Jamie", "jamie.example.test", "5", "NU", "yes"],
+            ],
+        ];
+        for sheet in judges {
+            let judge = configure(Roster::Judges, rows(sheet), 1).unwrap();
+            assert_eq!(
+                judge.rows[0].1,
+                ["Jamie", "jamie.example.test", "5", "NU", "yes"]
+            );
+        }
+    }
+
+    #[test]
     fn header_alias_as_a_room_name_stays_in_headerless_data() {
         let configured = configure(Roster::Rooms, rows(&[&["Room", "5"]]), 0).unwrap();
         assert!(!configured.named_headers);
         assert_eq!(configured.rows[0].1, ["Room", "5"]);
+        let team = [
+            "Team", "School", "", "", "Ann", "", "", "", "Bob", "", "", "",
+        ];
+        let configured = configure(Roster::Teams, rows(&[&team]), 0).unwrap();
+        assert_eq!(configured.rows[0].1, team);
     }
 }

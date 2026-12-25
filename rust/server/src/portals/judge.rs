@@ -953,3 +953,30 @@ async fn save_reason(db: &mut MySqlConnection, id: i32, reason: &str) -> Result<
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::disclosure_message;
+
+    #[test]
+    fn the_disclosure_notice_matches_each_speak_and_rank_policy() {
+        // 0 is unset, 1 is open and 2 is closed.
+        assert_eq!(disclosure_message(0, 0), None);
+        for (speaks, ranks, policy) in [
+            (1, 1, "open speaks and open ranks."),
+            (1, 2, "open speaks but closed ranks."),
+            (2, 1, "closed speaks but open ranks."),
+            (2, 2, "closed speaks and closed ranks."),
+            (1, 0, "open speaks."),
+            (2, 0, "closed speaks."),
+            (0, 1, "open ranks."),
+            (0, 2, "closed ranks."),
+        ] {
+            let notice = disclosure_message(speaks, ranks).unwrap_or_default();
+            assert!(
+                notice.starts_with(&format!("This tournament is {policy}")),
+                "speaks {speaks}, ranks {ranks}: {notice}"
+            );
+        }
+    }
+}

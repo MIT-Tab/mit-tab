@@ -394,4 +394,25 @@ mod tests {
         );
         assert_eq!(judge.rounds, [0]);
     }
+
+    #[test]
+    fn emails_need_a_name_and_a_real_host() {
+        for email in [
+            "pat@school.test",
+            "pat.lee+tab@mail.school.test",
+            "pat@localhost",
+        ] {
+            assert!(valid_email(email), "{email}");
+        }
+        for email in [
+            "pat",
+            "@school.test",
+            "pat@school",
+            "pat@school..test",
+            "pat@-school.test",
+            "pat lee@school.test",
+        ] {
+            assert!(!valid_email(email), "{email}");
+        }
+    }
 }

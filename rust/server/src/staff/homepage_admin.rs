@@ -500,5 +500,8 @@ mod tests {
         assert!(decode_logo(&encode(33, 16, ImageFormat::Png)).is_err());
         assert!(decode_logo(&encode(3001, 1600, ImageFormat::Png)).is_err());
         assert!(decode_logo(b"\x89PNG\r\n\x1a\nnot a logo").is_err());
+        let mut large = encode(32, 16, ImageFormat::Png);
+        large.resize(MAX_LOGO_BYTES + 1, 0);
+        assert_eq!(decode_logo(&large), Err("Logo must be 8MB or smaller."));
     }
 }

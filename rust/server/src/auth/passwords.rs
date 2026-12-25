@@ -67,3 +67,29 @@ pub fn dummy_verify(password: &[u8]) {
         &mut scratch,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::verify;
+
+    #[test]
+    fn only_the_right_password_opens_an_account() {
+        // One iteration keeps the test fast.
+        let tag = "ROyM/iuk2SczHFjYoqDME9bx8b2aVf2IJuvZ0qLnUd8=";
+        assert!(verify(b"right", &format!("pbkdf2_sha256$1$salt${tag}")));
+        assert!(!verify(b"wrong", &format!("pbkdf2_sha256$1$salt${tag}")));
+        for unusable in [
+            String::new(),
+            // Django stores this for an invited account that has no password yet.
+            "!Yk3v0Zb8mQ2sTn5pXc7wRd9fHj1gLa4eUi6oKs0B".into(),
+            format!("md5$1$salt${tag}"),
+            format!("pbkdf2_sha256$0$salt${tag}"),
+            format!("pbkdf2_sha256$many$salt${tag}"),
+            "pbkdf2_sha256$1$salt$not base64".into(),
+            "pbkdf2_sha256$1$salt$".into(),
+            format!("pbkdf2_sha256$1$salt${tag}$extra"),
+        ] {
+            assert!(!verify(b"right", &unusable), "{unusable:?}");
+        }
+    }
+}
