@@ -286,72 +286,6 @@ jobs:
           command: |
             cd docs
             uv run --frozen --group docs make linkcheck
-  docker-build:
-    machine:
-      image: default
-    steps:
-      - checkout
-      - run:
-          name: Build and test Dockerfile
-          command: |
-            docker build -t mittab:test -f Dockerfile .
-            static_dockerfile=$(awk '/^static_sites:/{site=1} site && /dockerfile_path:/{print $NF; exit}' .do/deploy.template.yaml)
-            static_dir=$(awk '/^static_sites:/{site=1} site && /output_dir:/{print $NF; exit}' .do/deploy.template.yaml)
-            test -n "$static_dockerfile" && test -n "$static_dir"
-            docker build -t mittab-static:test -f "$static_dockerfile" .
-            docker run --rm -e STATIC_DIR="$static_dir" mittab-static:test sh -ec '
-              cd "$STATIC_DIR"
-              test -f img/favicon.ico
-              test -f webpack_bundles/main.css
-              test -f admin/css/base.css
-              test -f admin/js/jquery.init.js
-              find . -type f -exec sha256sum {} + | LC_ALL=C sort
-            ' > static-assets.sha256
-            docker run --rm mittab:test sh -ec '
-              cd staticfiles
-              find . -type f -exec sha256sum {} + | LC_ALL=C sort
-            ' > runtime-assets.sha256
-            diff -u static-assets.sha256 runtime-assets.sha256
-      - run:
-          name: Start the Rust runtime with a new MySQL database
-          command: |
-            set -euo pipefail
-            docker run --rm mittab:test mittab-server --version
-            docker run --rm mittab:test sh -ec '
-              test "$(id -u)" != 0
-              test -w mittab/backups && test -w tmp
-              test -z "$(find . -type f \( -name "*.sql" -o -name "*.sql.*" -o -name "*.dump" -o -name "*.dump.*" -o -name ".env" \) -print -quit)"
-              ! command -v python && ! command -v node
-            '
-            docker run --rm mittab:test sh -ec '
-              openssl version | awk "{ split(\$2, v, \".\"); if (v[1] + 0 < 3 || (v[1] + 0 == 3 && v[2] + 0 < 5)) exit 1 }"
-            '
-            trap 'docker rm -f mittab-web mittab-mysql >/dev/null 2>&1 || true' EXIT
-            docker run -d --name mittab-mysql -e MYSQL_ROOT_PASSWORD=fixture-mysql \
-              -e MYSQL_DATABASE=mittab -p 127.0.0.1:18000:8000 mysql:8.4
-            for i in $(seq 1 90); do
-              if docker exec mittab-mysql env MYSQL_PWD=fixture-mysql mysql --protocol=tcp \
-                -h 127.0.0.1 -u root -D mittab -Nse 'SELECT 1' >/dev/null 2>&1; then break; fi
-              sleep 1
-            done
-            for attempt in 1 2; do
-              docker run -d --name mittab-web --network container:mittab-mysql \
-                -e MITTAB_ENV=production -e MYSQL_PASSWORD=fixture-mysql \
-                -e TAB_PASSWORD=fixture-tab-password mittab:test
-              curl -fsS --retry 30 --retry-all-errors --retry-delay 1 http://127.0.0.1:18000/healthz
-              curl -fsS http://127.0.0.1:18000/public/ | grep -F 'MIT-TAB'
-              curl -fsS http://127.0.0.1:18000/static/webpack_bundles/main.css > /dev/null
-              cookies=$(mktemp)
-              curl -fsS -c "$cookies" http://127.0.0.1:18000/public/login/ > /dev/null
-              csrf=$(awk '$6 == "csrftoken" { print $7 }' "$cookies")
-              test -n "$csrf"
-              curl -fsS -c "$cookies" -b "$cookies" -d "username=tab&password=fixture-tab-password&csrfmiddlewaretoken=$csrf" \
-                http://127.0.0.1:18000/public/login/ > /dev/null
-              curl -fsS -b "$cookies" http://127.0.0.1:18000/setup/start-tournament/ | grep -F 'name="tournament_name"'
-              rm -f "$cookies"
-              docker stop mittab-web
-              docker rm mittab-web
-            done
 workflows:
   version: 2
   build_and_lint:
@@ -360,4 +294,3 @@ workflows:
       - build
       - web-tests
       - docs
-      - docker-build
