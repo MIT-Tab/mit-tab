@@ -17,8 +17,8 @@ def test_pages_load_main_before_the_bundles_built_on_it():
     for template in TEMPLATES.rglob("*.html"):
         source = template.read_text(encoding="utf-8")
         used = [
-            source.index(tag) for name in dependents
-            for tag in (f"render_bundle '{name}'", f'render_bundle "{name}"') if tag in source
+            match.start() for name in dependents
+            for match in re.finditer(rf"render_bundle ['\"]{name}['\"]", source)
         ]
         if not used:
             continue
