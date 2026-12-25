@@ -7,6 +7,9 @@
 {% block extra_head %}
   {% render_bundle 'publicHome' %}
   {% render_bundle 'publicDisplay' %}
+  {# media="print" keeps the page from waiting for the font. Text shows in the system font until it arrives. #}
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&amp;display=swap"
+        media="print" onload="this.media='all'">
 {% endblock %}
 
 {% block banner %}{% endblock %}

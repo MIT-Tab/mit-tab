@@ -1,0 +1,79 @@
+/*!
+ * Rules and icons from Font Awesome Free 5.8.2 by @fontawesome - https://fontawesome.com
+ * License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License)
+ */
+// Only the icons this site uses, so no page waits for another company's stylesheet. The font files
+// still come from Font Awesome, after the page shows. To use another icon, add its code here.
+// test_icons.py fails when a page uses an icon that is not listed.
+$fonts: "https://use.fontawesome.com/releases/v5.8.2/webfonts";
+$icons: (
+  "arrow-left": "\f060",
+  "arrow-right": "\f061",
+  "building": "\f1ad",
+  "chalkboard-teacher": "\f51c",
+  "check": "\f00c",
+  "check-circle": "\f058",
+  "chevron-down": "\f078",
+  "crown": "\f521",
+  "door-closed": "\f52a",
+  "door-open": "\f52b",
+  "download": "\f019",
+  "edit": "\f044",
+  "exclamation-triangle": "\f071",
+  "external-link-alt": "\f35d",
+  "eye": "\f06e",
+  "eye-slash": "\f070",
+  "gavel": "\f0e3",
+  "history": "\f1da",
+  "info-circle": "\f05a",
+  "list": "\f03a",
+  "list-ol": "\f0cb",
+  "lock": "\f023",
+  "play": "\f04b",
+  "plus": "\f067",
+  "save": "\f0c7",
+  "scroll": "\f70e",
+  "search": "\f002",
+  "sign-in-alt": "\f2f6",
+  "sync": "\f021",
+  "times": "\f00d",
+  "trash": "\f1f8",
+  "tv": "\f26c",
+  "unlock-alt": "\f13e",
+  "upload": "\f093",
+);
+
+@font-face {
+  font-family: "Font Awesome 5 Free";
+  font-style: normal;
+  font-weight: 400;
+  src: url("#{$fonts}/fa-regular-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Font Awesome 5 Free";
+  font-style: normal;
+  font-weight: 900;
+  src: url("#{$fonts}/fa-solid-900.woff2") format("woff2");
+}
+
+.fa,
+.far,
+.fas {
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-font-smoothing: antialiased;
+  display: inline-block;
+  font-family: "Font Awesome 5 Free";
+  font-style: normal;
+  font-variant: normal;
+  font-weight: 900;
+  line-height: 1;
+  text-rendering: auto;
+}
+
+.far { font-weight: 400; }
+.fa-3x { font-size: 3em; }
+
+@each $name, $code in $icons {
+  .fa-#{$name}::before { content: $code; }
+}

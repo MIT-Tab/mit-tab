@@ -3,6 +3,7 @@ import "../css/mobile.scss";
 import "../css/navigation.scss";
 import "../css/tab-cards.scss";
 import "../css/judge-speaker-points.scss";
+import "../css/icons.scss";
 
 import "./ui";
 import "./pairing";
