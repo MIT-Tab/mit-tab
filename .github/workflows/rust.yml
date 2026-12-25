@@ -25,6 +25,7 @@ jobs:
   checks:
     name: Rust formatting, lint, and tabulation
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - parallel:
@@ -44,6 +45,7 @@ jobs:
   parity:
     name: Rust server matches Django
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write # Codecov accepts this instead of a stored token.
@@ -69,6 +71,7 @@ jobs:
   browser:
     name: Chrome workflows on the Rust server
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - parallel:
