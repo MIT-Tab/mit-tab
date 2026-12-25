@@ -7271,6 +7271,42 @@ def test_roster_upload_pages_match_django(html_assets):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_team_choices_split_paired_and_free_teams_by_round():
+    tab = legacy_tab_session("team-choices-tab")
+    TabSettings.set("start_tournament_wizard_completed", 1)
+    TabSettings.set("cur_round", 3)
+    TabSettings.set("tot_rounds", 5)
+    school = School.objects.create(name="Team Choices School")
+    a, b, c, d, e, _ = [Team.objects.create(name=f"Choice {name}", school=school, seed=0) for name in "ABCDEF"]
+    first, _ = [Round.objects.create(round_number=1, gov_team=gov, opp_team=opp) for gov, opp in ((a, b), (c, d))]
+    # A is in two round 2 debates, once per side. F is never paired.
+    second, _ = [Round.objects.create(round_number=2, gov_team=gov, opp_team=opp) for gov, opp in ((a, c), (e, a))]
+    client = Client()
+    client.cookies["sessionid"] = tab
+
+    def names(html):
+        return "".join(re.findall(r"Choice ([A-F])", html))
+
+    with rust_server() as port:
+        for debate, team, side, free, paired in (
+                (first, a, "gov", "EF", "BCD"), (first, b, "opp", "EF", "ACD"),
+                (second, a, "gov", "BDF", "CE"), (second, c, "opp", "BDF", "AE")):
+            path = f"/round/{debate.id}/{team.id}/alternative_teams/{side}/"
+            status, _, body = request(port, path, cookie=tab)
+            assert status == 200
+            assert_html_bytes(body, client.get(path).content)
+            lists = body.decode().split("Teams Not Paired In")[1].split("Teams Paired In")
+            assert [names(html) for html in lists] == [free, paired], path
+        for debate, free, paired in ((first, "EF", "CD"), (second, "BDF", "E")):
+            status, _, body = request(port, f"/round/{debate.id}/edit/", cookie=tab)
+            assert status == 200
+            for label in ("Government", "Opposition"):
+                menu = body.decode().split(f"{label} · ")[1].split("</select>")[0]
+                available, assigned = menu.split('<optgroup label="Available">')[1].split('<optgroup label="Already assigned">')
+                assert (names(available), names(assigned)) == (free, paired), label
+
+
+@pytest.mark.django_db(transaction=True)
 def test_native_manual_pairing_corrections_are_transactional_and_staff_only():
     from mittab.apps.tab.models import ManualJudgeAssignment, NoShow
 

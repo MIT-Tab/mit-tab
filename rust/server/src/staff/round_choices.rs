@@ -16,8 +16,7 @@ pub struct Choice {
 
 #[derive(Serialize)]
 pub struct Choices {
-    pub government: Vec<Choice>,
-    pub opposition: Vec<Choice>,
+    pub teams: Vec<Choice>,
     pub judges: Vec<Choice>,
     pub rooms: Vec<Choice>,
 }
@@ -28,8 +27,7 @@ pub async fn all(
     detail: &Detail,
 ) -> Result<Choices, sqlx::Error> {
     Ok(Choices {
-        government: teams(db, kind, detail, true).await?,
-        opposition: teams(db, kind, detail, false).await?,
+        teams: teams(db, kind, detail).await?,
         judges: judges(db, kind, detail).await?,
         rooms: rooms(db, kind, detail).await?,
     })
@@ -39,12 +37,11 @@ pub async fn teams(
     db: &mut MySqlConnection,
     kind: Debate,
     detail: &Detail,
-    government: bool,
 ) -> Result<Vec<Choice>, sqlx::Error> {
     let stage = kind.stage_column();
     let table = kind.table();
-    let other = detail.team(!government).map_or(0, |team| team.id);
-    let original = detail.team(government).map_or(0, |team| team.id);
+    let gov = detail.team(true).map_or(0, |team| team.id);
+    let opp = detail.team(false).map_or(0, |team| team.id);
     let sql = if kind == Debate::Outround {
         format!(
             "SELECT t.id, t.name,
@@ -55,7 +52,8 @@ pub async fn teams(
         )
     } else {
         format!("SELECT t.id, t.name,
-           EXISTS(SELECT 1 FROM {table} r WHERE r.{stage} = ? AND t.id IN (r.gov_team_id, r.opp_team_id)) AS occupied
+           EXISTS(SELECT 1 FROM {table} r WHERE r.gov_team_id = t.id AND r.{stage} = ?)
+           OR EXISTS(SELECT 1 FROM {table} r WHERE r.opp_team_id = t.id AND r.{stage} = ?) AS occupied
            FROM tab_team t WHERE t.id NOT IN (?, ?) ORDER BY t.name, t.id")
     };
     let mut select =
@@ -63,10 +61,12 @@ pub async fn teams(
     if kind == Debate::Outround {
         let division = detail.snapshot.division.unwrap_or_default();
         select = select.bind(division).bind(division);
+    } else {
+        select = select.bind(detail.stage);
     }
     Ok(select
-        .bind(original)
-        .bind(other)
+        .bind(gov)
+        .bind(opp)
         .fetch_all(db)
         .await?
         .into_iter()

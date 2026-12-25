@@ -30,8 +30,8 @@
         {{ hidden(csrf, revision, "swap") }}
         <button class="btn btn-outline-primary" type="submit">Switch Sides</button>
       </form>
-      {{ pick("Government · " ~ pairing.gov_team.name, "government", options.government, csrf, revision) }}
-      {{ pick("Opposition · " ~ pairing.opp_team.name, "opposition", options.opposition, csrf, revision) }}
+      {{ pick("Government · " ~ pairing.gov_team.name, "government", options.teams, csrf, revision) }}
+      {{ pick("Opposition · " ~ pairing.opp_team.name, "opposition", options.teams, csrf, revision) }}
     </section>
     <section class="col-lg-6">
       <h2 class="h5">Room</h2>
