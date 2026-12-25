@@ -23,6 +23,7 @@ jobs:
   backend:
     name: Backend tests (${{ matrix.part }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +51,7 @@ jobs:
   browser:
     name: Browser tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       # Browser layout tests need the bundles built below.
       MITTAB_FAKE_WEBPACK_LOADER: '0'
