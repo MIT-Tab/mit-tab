@@ -58,6 +58,12 @@ jobs:
       MITTAB_SKIP_WEBPACK_BUILD: '1'
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # Shell steps only. The runner rewrites the event file each time a step starts, and actions
+      # written in JavaScript crash if they read it at that moment.
       - parallel:
           - uses: ./.github/actions/setup
           - uses: ./.github/actions/bundles
