@@ -24,5 +24,5 @@ and speaks/ranks; it contains no scratch, judge-calibration, or private contact
 data. The downloadable bundle remains available with a deprecation note.
 Existing small API endpoints remain available for compatibility.
 
-Deploy this endpoint before the sister black-rod PR that consumes it. No database
-migration is needed, and existing manual publication flags can remain in storage.
+No database migration is needed, and existing manual publication flags can remain
+in storage.

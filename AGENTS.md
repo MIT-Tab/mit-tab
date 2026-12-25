@@ -5,7 +5,7 @@
 - For every implementation task, read and follow `.agents/skills/mittab-task/SKILL.md` before changing files. Use this repo copy even if an older user-level `mittab-task` skill is installed.
 - When the user starts a chat by asking you to implement a feature or fix a bug, treat that request as authorization to push a branch and open a pull request. Open the PR as part of the task unless the user asks to keep the work local or says otherwise.
 - Never manually poll CI. Use the skill's CI watcher once, with the agent's background completion mechanism, then end the turn. See the skill for Codex and Claude instructions.
-- `docs/` is public-facing guidance for using the platform during a tournament. Add documentation there only when tournament directors need to understand a feature or take action. Keep internal architecture, storage design, and migration details in PR descriptions. Automatic fixes that require no action from tournament directors do not need public documentation.
+- `docs/` is public-facing guidance for using the platform during a tournament. Add documentation there only when tournament directors need to understand a feature or take action. Keep internal architecture, storage design, verification, and migration details in PR descriptions or `dev-notes/`. Automatic fixes that require no action from tournament directors do not need public documentation.
 
 ## Board access invariants
 
@@ -16,7 +16,7 @@
 - Board outround commands may operate on teams, sides, rooms, and results only. They must never call judge pairing/eligibility logic or alter/delete existing judge assignments or chairs, including indirectly through round deletion.
 - Use explicit server-side route/method and field allowlists. Broader staff permissions must not override board restrictions. Do not pass unrestricted Judge, Scratch, or AuditEvent objects to board templates or serializers.
 - Access expansions must include negative authorization tests, response-schema tests, tests that changing protected data cannot change board responses for otherwise identical allowed state, and tests that board mutations leave protected state unchanged.
-- The implemented behavior and security boundary are documented in [docs/Board-Access.md](docs/Board-Access.md).
+- The implemented behavior and security boundary are documented in [docs/Board-Access.md](docs/Board-Access.md); how it is tested is in [dev-notes/Board-Access-verification.md](dev-notes/Board-Access-verification.md).
 
 ## User-facing copy
 

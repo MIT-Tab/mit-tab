@@ -104,23 +104,6 @@ including the board's safe projection. Failed judge assignment leaves the existi
 panel and card annotations intact; scoped outround assignment resets only the
 selected undecided debates.
 
-## Verification
-
-`mittab/libs/tests/views/test_board_audit_access.py` tests access timing, active
-sessions, extra privilege flags, direct protected-route requests, response
-projection, independence from scratch/calibration changes, prohibited database
-reads, read-only inrounds, protected-state preservation, judge-logic isolation,
-bracket/seed correctness, stale forms, CSRF and transaction rollback.
-
-Run this suite together with the existing board, tab, export, public-view and
-outround tests. The required lint commands remain those in AGENTS.md. Core feature
-changes require no dependency updates or database migration.
-
-The security suite has been exercised on isolated SQLite and MySQL 8.0.43,
-including direct-access attempts with additional staff and superuser privileges.
-External backup subprocesses were stubbed during these local runs to avoid
-contacting another tournament database. No dependency versions were changed.
-
 ## Public roster history and expected records
 
 Public team and judge lists show a dedicated public roster change log, without
