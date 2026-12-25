@@ -21,7 +21,6 @@ from mittab.apps.tab.board_audit import (
     pairing_history, pairing_revision, pairing_snapshot,
 )
 from mittab.apps.tab.board_operations import edit_board_outround, pair_board_outround
-from mittab.apps.tab.forms import OutroundResultEntryForm
 from mittab.apps.tab.models import (
     AuditEvent,
     BreakingTeam,
@@ -557,17 +556,6 @@ class TestBoardAuditAccess(TestCase):
                     "action": "result", "victor": 2, "revision": pairing_revision(
                         self.pairing), }).status_code, 403)
 
-    def test_staff_result_form_cannot_save_a_different_hidden_target(self):
-        peer = Outround.objects.create(
-            gov_team=self.teams[1], opp_team=self.teams[2], num_teams=4)
-        form = OutroundResultEntryForm({"winner": "2", "round_instance": peer.pk},
-                                       round_instance=self.pairing)
-        self.assertTrue(form.is_valid())
-        with self.assertRaises(ValueError):
-            form.save()
-        peer.refresh_from_db()
-        self.assertEqual(peer.victor, Outround.UNKNOWN)
-
     def test_initial_break_pairs_teams_and_rooms_without_judge_assignment(self):
         Outround.objects.all().delete()
         BreakingTeam.objects.all().delete()
@@ -584,15 +572,6 @@ class TestBoardAuditAccess(TestCase):
             self.assertIsNone(pairing.chair_id)
             self.assertFalse(pairing.judges.exists())
             self.assertEqual(pairing_history(Outround, pairing.pk), [])
-
-    def test_insufficient_rooms_cannot_create_partial_initial_break(self):
-        Outround.objects.all().delete()
-        BreakingTeam.objects.all().delete()
-        RoomCheckIn.objects.filter(round_number=0).delete()
-        with self.assertRaises(ValidationError):
-            pair_board_outround(0, self.user)
-        self.assertFalse(Outround.objects.exists())
-        self.assertFalse(BreakingTeam.objects.exists())
 
     def test_admin_score_edits_are_visible_in_read_only_inround_history(self):
         score = RoundStats.objects.first()

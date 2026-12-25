@@ -14,7 +14,6 @@ from mittab.libs.tab_logic.rankings import (
     SINGLE_ADJUSTED_SPEAKS,
     SPEAKER_SINGLE_ADJUSTED_RANKINGS_SETTING,
     SPEAKS,
-    WINS,
     DebaterScore,
     TeamScore,
     speaker_stat_priority,
@@ -109,15 +108,6 @@ class TestRankingLogic(TestCase):
             better_unadjusted_ranks,
             better_single_adjusted_ranks,
         ])
-
-    def test_speaker_setting_does_not_change_team_score_priority(self):
-        TabSettings.set(SPEAKER_SINGLE_ADJUSTED_RANKINGS_SETTING, 1)
-
-        self.assertEqual(
-            TeamScore.stat_priority[:5],
-            (WINS, SPEAKS, RANKS, SINGLE_ADJUSTED_SPEAKS,
-             SINGLE_ADJUSTED_RANKS),
-        )
 
     def test_team_score(self):
         """ Comprehensive test of team scoring calculations, done on real

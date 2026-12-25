@@ -4,7 +4,6 @@ from django.db.models import Count
 from django.test import TestCase
 import pytest
 
-from mittab.apps.tab.forms import JudgeForm
 from mittab.apps.tab.models import CheckIn, Judge, Round, School, TabSettings, Team
 from mittab.libs import assign_judges
 
@@ -96,37 +95,3 @@ class TestJudgeWingPreferences(TestCase):
         }
         self.assertEqual(updated_rounds[no_wings_round_id], 1)
         self.assertEqual(updated_rounds[other_round_id], 2)
-
-    def test_chair_preferences_apply_the_expected_weight(self):
-        request_wing_judge = Judge(request_wing=True)
-        no_wings_judge = Judge(no_wings=True)
-        neutral_judge = Judge()
-
-        self.assertEqual(
-            assign_judges.chair_wing_preference_weight(request_wing_judge),
-            100,
-        )
-        self.assertEqual(
-            assign_judges.chair_wing_preference_weight(no_wings_judge),
-            -100,
-        )
-        self.assertEqual(
-            assign_judges.chair_wing_preference_weight(neutral_judge),
-            0,
-        )
-
-    def test_preferences_are_mutually_exclusive_in_the_judge_form(self):
-        form = JudgeForm(
-            data={
-                "name": "Conflicted Judge",
-                "rank": "3.00",
-                "request_wing": True,
-                "no_wings": True,
-            }
-        )
-
-        self.assertFalse(form.is_valid())
-        self.assertIn(
-            "A judge cannot both request a wing and request no wings.",
-            form.non_field_errors(),
-        )

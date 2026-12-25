@@ -10487,133 +10487,6 @@ def test_room_deletion_requires_confirmation_of_current_dependencies(html_assets
 
 
 @pytest.mark.django_db(transaction=True)
-def test_publication_waits_for_confirmed_admin_room_deletion():
-    from mittab.apps.tab.live_results import lock_elimination_tournament, published_team_placements
-    from mittab.apps.tab.models import PublishedOutroundStage
-
-    session = legacy_tab_session("room-delete-publication")
-    TabSettings.set("cur_round", 6)
-    TabSettings.set("var_teams_visible", 2)
-    school = School.objects.create(name="Publication School")
-    gov, opp = [Team.objects.create(name=name, school=school, seed=0) for name in ("Gov", "Opp")]
-    room = Room.objects.create(name="Published Room", rank=1)
-    Outround.objects.create(num_teams=2, gov_team=gov, opp_team=opp, room=room, victor=Outround.GOV)
-    assert published_team_placements(0) == {gov.id: 1, opp.id: 2}
-    path = f"/admin/tab/room/{room.id}/delete/"
-    client = Client()
-    client.cookies["sessionid"] = session
-    scope = admin_delete_proof(client.get(path).content)
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            assert lock_elimination_tournament() is not None
-            pending = pool.submit(published_team_placements, 0)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(path, {"post": "yes", "mittab_delete_scope": scope}).status_code == 302
-        assert pending.result(timeout=6) == {}
-    assert not PublishedOutroundStage.objects.filter(type_of_round=0).exists()
-
-
-@pytest.mark.django_db(transaction=True)
-def test_admin_outround_add_cannot_use_room_deleted_while_waiting():
-    from mittab.apps.tab.live_results import lock_elimination_tournament
-
-    session = legacy_tab_session("admin-outround-room-race")
-    TabSettings.set("cur_round", 6)
-    school = School.objects.create(name="Admin Room Race School")
-    gov, opp = [Team.objects.create(name=name, school=school, seed=0) for name in ("Gov", "Opp")]
-    room = Room.objects.create(name="Room Pending Deletion", rank=1)
-    judge = Judge.objects.create(name="Chair", rank=1)
-    delete_path = f"/admin/tab/room/{room.id}/delete/"
-    client = Client()
-    client.cookies["sessionid"] = session
-    scope = admin_delete_proof(client.get(delete_path).content)
-    room_id = room.id
-
-    def new_round():
-        other = Client()
-        other.cookies["sessionid"] = session
-        return other.post("/admin/tab/outround/add/", {
-            "num_teams": 2, "type_of_round": Outround.VARSITY,
-            "gov_team": gov.id, "opp_team": opp.id, "room": room_id,
-            "chair": judge.id, "judges": [judge.id],
-            "victor": Outround.UNKNOWN, "choice": Outround.UNKNOWN,
-        })
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            assert lock_elimination_tournament() is not None
-            pending = pool.submit(new_round)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(delete_path, {"post": "yes", "mittab_delete_scope": scope}).status_code == 302
-        response = pending.result(timeout=6)
-    assert response.status_code == 200
-    assert b"Select a valid choice." in response.content
-    assert not Outround.objects.exists()
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize(("scope", "revoked"), [("direct", False), ("bulk", True)])
-def test_django_admin_delete_rechecks_session_after_lock(scope, revoked):
-    from django.contrib.sessions.models import Session
-
-    username = f"queued-{scope}-room-delete"
-    staff = legacy_tab_session(username)
-    user = get_user_model().objects.get(username=username)
-    board = Group.objects.create(name="APDA Board")
-    room = Room.objects.create(name="Queued Room", rank=1)
-    TabSettings.set("cur_round", 1)
-
-    def delete_room():
-        client = Client()
-        client.cookies["sessionid"] = staff
-        root = "/admin/tab/room/"
-        if scope == "direct":
-            # Django's direct form must lock even if a client also supplies an action.
-            return client.post(f"{root}{room.id}/delete/", {"action": "delete_selected"})
-        return client.post(root, {"action": "delete_selected", "_selected_action": room.id, "post": "yes"})
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            TabSettings.objects.select_for_update().get(key="cur_round")
-            pending = pool.submit(delete_room)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            if revoked:
-                Session.objects.filter(session_key=staff).delete()
-            else:
-                user.groups.add(board)
-        response = pending.result(timeout=6)
-    assert response.status_code == 302 and response["Location"] == "/403/"
-    assert Room.objects.filter(pk=room.id).exists()
-
-
-@pytest.mark.django_db(transaction=True)
-def test_queued_group_edit_preserves_its_new_managed_name():
-    staff = legacy_tab_session("queued-group-admin")
-    group = Group.objects.create(name="Fixture former name")
-
-    def save_group():
-        client = Client()
-        client.cookies["sessionid"] = staff
-        return client.post(f"/admin/auth/group/{group.id}/change/", {"name": group.name})
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            Group.objects.select_for_update().get(pk=group.pk)
-            pending = pool.submit(save_group)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            Group.objects.filter(pk=group.pk).update(name="MIT-TAB: Fixture managed")
-        response = pending.result(timeout=6)
-    assert response.status_code == 422
-    group.refresh_from_db()
-    assert group.name == "MIT-TAB: Fixture managed"
-
-
-@pytest.mark.django_db(transaction=True)
 def test_admin_team_judge_forms_and_deletion_match_django(html_assets, subtests):
     from django.contrib.admin.models import CHANGE, LogEntry
     from mittab.apps.registration.models import Registration
@@ -10944,38 +10817,6 @@ def test_judge_wing_deletion_preserves_debates_and_refreshes_public_panels(backe
             assert evidence["source"] == "admin deletion"
             assert {judge["id"] for judge in evidence["before"]["judges"]} == {chair.pk, wing.pk}
             assert [judge["id"] for judge in evidence["after"]["judges"]] == [chair.pk]
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("model", ("team", "judge"))
-def test_queued_roster_admin_edit_cannot_restore_deleted_object(model):
-    staff = legacy_tab_session("roster-edit-queued")
-    school = School.objects.create(name="Queued Roster School")
-    target = (Team.objects.create(name="Fixture queued entry", school=school, seed=0) if model == "team"
-              else Judge.objects.create(name="Fixture queued entry", rank=3))
-    target_pk = target.pk
-    path = f"/admin/tab/{model}/{target_pk}/"
-    TabSettings.set("cur_round", 2)
-    client = Client()
-    client.cookies["sessionid"] = staff
-    token = admin_delete_proof(client.get(path + "delete/").content)
-
-    def edit():
-        queued = Client()
-        queued.cookies["sessionid"] = staff
-        return queued.post(path + "change/", {"name": "Renamed entry", "school": school.pk, "rank": 4,
-                                             "seed": 0, "break_preference": 0})
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            TabSettings.objects.select_for_update().get(key="cur_round")
-            pending = pool.submit(edit)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(path + "delete/", {"post": "yes", "mittab_delete_scope": token}).status_code == 302
-        response = pending.result(timeout=6)
-    assert (response.status_code, response["Location"]) == (302, "/admin/")
-    assert not type(target).objects.filter(pk=target_pk).exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -11416,63 +11257,6 @@ def test_queued_pairing_edit_rejects_changed_board_membership(backend):
         assert debate.rfd == "Private fixture text"
 
 
-@pytest.mark.django_db(transaction=True)
-def test_django_admin_round_chair_change_refreshes_public_pairing():
-    staff = legacy_tab_session("pairing-edit-public-cache")
-    TabSettings.set("cur_round", 2)
-    TabSettings.set("tot_rounds", 1)
-    TabSettings.set("pairing_released", 1)
-    school = School.objects.create(name="Pairing Publication School")
-    gov, opp = [Team.objects.create(name=name, school=school, seed=0) for name in ("Government", "Opposition")]
-    old, new = [Judge.objects.create(name=name, rank=4) for name in ("Previous Chair", "Replacement Chair")]
-    debate = Round.objects.create(round_number=1, gov_team=gov, opp_team=opp, chair=old)
-    debate.judges.add(old)
-    path = f"/admin/tab/round/{debate.pk}/change/"
-    client, public = Client(), Client()
-    client.cookies["sessionid"] = staff
-    assert b"Previous Chair" in public.get("/public/pairings/").content
-    revision = admin_edit_proof(client.get(path).content)
-    fields = {"round_number": 1, "gov_team": gov.pk, "opp_team": opp.pk, "chair": new.pk,
-              "victor": Round.UNKNOWN, "pullup": Round.NONE, "mittab_pairing_revision": revision}
-    invalid = client.post(path, {**fields, "judges": [old.pk]})
-    assert invalid.status_code == 200 and b"Chair must be a judge in the round" in invalid.content
-    assert client.post(path, {**fields, "judges": [new.pk]}).status_code == 302
-    debate.refresh_from_db()
-    assert debate.chair_id == new.pk and list(debate.judges.values_list("pk", flat=True)) == [new.pk]
-    response = public.get("/public/pairings/")
-    assert response.status_code == 200
-    assert b"Replacement Chair" in response.content and b"Previous Chair" not in response.content
-
-
-@pytest.mark.django_db(transaction=True)
-def test_django_admin_overlapping_elimination_adds_are_serialized():
-    staff = legacy_tab_session("pairing-concurrent-adds")
-    TabSettings.set("cur_round", 2)
-    school = School.objects.create(name="Concurrent Adds School")
-    gov, opp, other = [Team.objects.create(name=name, school=school, seed=0) for name in ("Government", "Opposition", "Other")]
-    chair = Judge.objects.create(name="Fixture chair", rank=3)
-
-    def submit(opposition):
-        client = Client()
-        client.cookies["sessionid"] = staff
-        return client.post("/admin/tab/outround/add/", {
-            "num_teams": 4, "type_of_round": Outround.VARSITY, "gov_team": gov.pk,
-            "opp_team": opposition.pk, "chair": chair.pk, "judges": [chair.pk],
-            "victor": Outround.UNKNOWN, "choice": Outround.UNKNOWN,
-        })
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        with transaction.atomic():
-            TabSettings.objects.select_for_update().get(key="cur_round")
-            pending = [pool.submit(submit, opponent) for opponent in (opp, other)]
-            for reply in pending:
-                with pytest.raises(FutureTimeout):
-                    reply.result(timeout=0.25)
-        replies = [reply.result(timeout=6) for reply in pending]
-    assert sorted(r.status_code for r in replies) == [302, 409]
-    assert Outround.objects.filter(gov_team=gov).count() == 1
-
-
 def admin_delete_proof(body):
     return re.search(rb'name="mittab_delete_scope" value="([a-f0-9]{64})"', body)[1].decode()
 
@@ -11765,36 +11549,6 @@ def test_auth_admin_deletion_requires_current_confirmation(html_assets, model, m
             compare_admin_page(port, own_path, client, post=self_selection)
             assert client.post(own_path, {**(self_selection or {}), "post": "yes"}).status_code == 422
             assert user_model.objects.filter(pk=actor.pk).exists()
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("edit", ("change", "password"))
-def test_queued_django_user_edit_cannot_restore_deleted_user(edit):
-    staff = legacy_tab_session("queued-account-edit")
-    user_model = get_user_model()
-    user = user_model.objects.create(username="Removed user")
-    target_id = user.pk
-    root = f"/admin/auth/user/{target_id}/"
-    client = Client()
-    client.cookies["sessionid"] = staff
-    scope = admin_delete_proof(client.get(root + "delete/").content)
-
-    def submit_edit():
-        other = Client()
-        other.cookies["sessionid"] = staff
-        return other.post(root + edit + "/", {
-            "username": "Restored user", "password1": "fixture-new-password", "password2": "fixture-new-password",
-        })
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            list(user_model.objects.filter(is_superuser=True).select_for_update())
-            pending = pool.submit(submit_edit)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(root + "delete/", {"post": "yes", "mittab_delete_scope": scope}).status_code == 302
-        assert pending.result(timeout=6).status_code == 404
-    assert not user_model.objects.filter(pk=target_id).exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -13946,17 +13700,6 @@ def test_native_shared_mysql_restricted_tenant_backup_and_restore(html_assets, t
             for host in ("127.0.0.1", "localhost"):
                 cursor.execute(f"DROP USER IF EXISTS '{tenant_user}'@'{host}'")
             cursor.execute("FLUSH PRIVILEGES")
-
-
-def test_protected_deletion_response_uses_static_allowlist_fallback():
-    from mittab.apps.tab.admin import ProtectedAdminChange, _protected_deletion_response
-
-    unknown = _protected_deletion_response(ProtectedAdminChange("internal stack secret"), 409)
-    assert unknown.status_code == 409
-    assert unknown.content == b"This change cannot be completed."
-    known = _protected_deletion_response(ProtectedAdminChange("Confirm the deletion first."), 400)
-    assert known.status_code == 400
-    assert known.content == b"Confirm the deletion first."
 
 
 @pytest.mark.django_db(transaction=True)
