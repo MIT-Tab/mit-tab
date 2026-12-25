@@ -365,8 +365,11 @@ pub async fn histories(
         Option<String>,
         bool,
     );
+    // Automatic pairing and ballot entry write most of this log, and the loop below ignores them.
+    // Leave those events and their full snapshots in the database.
+    let sources = vec!["?"; MANUAL_SOURCES.len()].join(", ");
     for (id, kind, actor, time, public, assigned, removed_judge, chair, new_chair, old_chair, current) in
-        sqlx::query_as::<_, Event>(
+        MANUAL_SOURCES.iter().fold(sqlx::query_as::<_, Event>(AssertSqlSafe(format!(
             "SELECT CAST(a.object_id AS SIGNED), a.event_type, COALESCE(u.username, 'Unknown'), a.created_at,
              CASE WHEN JSON_TYPE(JSON_EXTRACT(a.changes, '$.public')) = 'OBJECT'
                 THEN CAST(JSON_EXTRACT(a.changes, '$.public') AS CHAR) END,
@@ -386,10 +389,10 @@ pub async fn histories(
              FROM tab_auditevent a JOIN django_content_type t ON t.id = a.content_type_id
              LEFT JOIN auth_user u ON u.id = a.user_id
              WHERE t.app_label = 'tab' AND t.model = ?
-             AND (JSON_TYPE(JSON_EXTRACT(a.changes, '$.public')) = 'OBJECT'
-                  OR a.event_type IN ('manual_judge_assign', 'manual_judge_remove', 'manual_chair_change'))
+             AND (a.event_type IN ('manual_judge_assign', 'manual_judge_remove', 'manual_chair_change')
+                  OR JSON_UNQUOTE(JSON_EXTRACT(a.changes, '$.public.source')) IN ({sources}))
              ORDER BY a.created_at, a.id",
-        ).bind(model).fetch_all(db).await?
+        ))).bind(model), |query, source| query.bind(*source)).fetch_all(db).await?
     {
         let structured = public.is_some();
         if current && matches!(kind.as_str(), "manual_judge_assign" | "manual_judge_remove" | "manual_chair_change") {
