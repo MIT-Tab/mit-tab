@@ -4249,6 +4249,85 @@ def test_board_inround_audit_matches_django(html_assets, subtests):
         assert request(port, path, cookie=board)[0] == 403
 
 
+@pytest.mark.django_db(transaction=True)
+def test_pairing_history_skips_automatic_changes_and_keeps_manual_ones(html_assets, subtests):
+    from mittab.apps.tab.board_audit import PUBLIC_SOURCES, pairing_snapshot, record_pairing_removal
+
+    staff = legacy_tab_session("history-filter-staff")
+    board = legacy_tab_session("history-filter-board")
+    actor = get_user_model().objects.get(username="history-filter-staff")
+    get_user_model().objects.get(username="history-filter-board").groups.create(name="APDA Board")
+    TabSettings.set("start_tournament_wizard_completed", 1)
+    TabSettings.set("tot_rounds", 1)
+    TabSettings.set("cur_round", 2)
+    school = School.objects.create(name="History School")
+    north, south = [Team.objects.create(name=name, school=school, seed=0) for name in ("North", "South")]
+    judges = [Judge.objects.create(name=f"History Judge {i}", rank=5) for i in range(3)]
+    live = Round.objects.create(round_number=1, gov_team=north, opp_team=south, victor=Round.GOV, chair=judges[0])
+    live.judges.add(*judges)
+    outround = Outround.objects.create(num_teams=4, gov_team=north, opp_team=south, chair=judges[0])
+    outround.judges.add(*judges)
+    csrf = "a" * 32
+
+    def record(source, room, *, kind=AuditEvent.EDIT, side="opp_team", **extra):
+        """Board pages name the room of each event they keep. Staff pages mark the changed side."""
+        for pairing in (live, outround):
+            before, after = pairing_snapshot(pairing), pairing_snapshot(pairing)
+            after.update({"room": {"id": 1, "name": room}, side: {"id": 1, "name": "Changed team"}})
+            AuditEvent.record(pairing, kind, actor, changes={
+                "public": {"before": before, "after": after, **source}, **extra})
+
+    automatic = ("staff pairing", "staff judge assignment", "staff room assignment", "ballot entry",
+                 "staff judge correction", "Admin Scores", "admin scores ")
+    for source in automatic:
+        record({"source": source}, f"Hidden {source}")
+    record({}, "Hidden without a source")
+    for index, source in enumerate((7, None, ["admin scores"], {"source": "admin scores"})):
+        record({"source": source}, f"Hidden odd source {index}")
+    # A manual kind counts for the judge markers even when its snapshot came from an automatic step.
+    record({"source": "staff pairing"}, "Hidden manual kind", kind=AuditEvent.MANUAL_JUDGE_ASSIGN,
+           assigned_judge=judges[1].name)
+    for pairing in (live, outround):
+        AuditEvent.record(pairing, AuditEvent.MANUAL_JUDGE_ASSIGN, actor, changes={
+            "assigned_judge": judges[2].name, "public": [{"source": "admin scores"}]})
+        AuditEvent.record(pairing, AuditEvent.EDIT, actor, changes={"public": "admin scores"})
+    for source in sorted(PUBLIC_SOURCES):
+        record({"source": source}, f"Kept {source}", side="gov_team")
+
+    removed = pairing_snapshot(live)
+    record_pairing_removal(Round, 9001, {**removed, "room": {"id": 1, "name": "Kept deleted room"}}, actor)
+    AuditEvent.record(live, AuditEvent.EDIT, actor, changes={"public": {
+        "source": "staff re-pairing", "after": None,
+        "before": {**removed, "room": {"id": 1, "name": "Hidden re-paired room"}}}})
+
+    pages = (
+        (staff, "/pairings/status/"), (staff, "/round/1/"),
+        (board, "/apda-board/inrounds/1/"), (board, "/apda-board/inrounds/?manual=1"),
+        (staff, "/outround_pairing/0/4"), (board, "/apda-board/outrounds/"), (board, f"/apda-board/tab-card/{north.id}/"),
+    )
+    with rust_server(overrides=html_assets) as port:
+        for session, path in pages:
+            with subtests.test(path=path):
+                status, _, body = request(
+                    port, path, extra_headers={"Cookie": f"sessionid={session}; csrftoken={csrf}"})
+                token = re.search(rb'name="csrfmiddlewaretoken" value="([A-Za-z0-9]{64})"', body)
+                client = Client()
+                client.cookies["sessionid"] = session
+                client.cookies["csrftoken"] = csrf
+                with patch("django.middleware.csrf._get_new_csrf_string",
+                           return_value=token[1][:32].decode() if token else csrf):
+                    reference = client.get(path)
+                assert status == reference.status_code == 200
+                assert_html_bytes(body, reference.content)
+                assert b"Hidden" not in body
+                if session == board:
+                    assert [source for source in PUBLIC_SOURCES if f"Kept {source}".encode() not in body] == []
+                else:
+                    assert b"gov-team manual-team" in body and b"opp-team manual-team" not in body
+                if "inrounds" in path:
+                    assert b"Kept deleted room" in body
+
+
 def multipart_request(port, path, *, fields, file, cookie, file_field="file"):
     boundary = "mittab-rust-test-boundary"
     body = bytearray()
