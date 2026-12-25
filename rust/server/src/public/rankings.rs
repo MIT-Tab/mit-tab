@@ -504,7 +504,8 @@ pub async fn speaker_page(State(app): State<App>, Extension(actor): Extension<Ac
             SELECT d.id, d.name, t.name FROM tab_debater d
              LEFT JOIN (SELECT debater_id, MIN(team_id) AS team_id FROM tab_team_debaters GROUP BY debater_id) m
                ON m.debater_id = d.id
-             LEFT JOIN tab_team t ON t.id = m.team_id;
+             LEFT JOIN tab_team t ON t.id = m.team_id
+             WHERE t.ranking_public IS NOT FALSE;
         ";
         let mut display_rows: HashMap<String, (bool, bool, bool, u32, Option<u32>)> =
             HashMap::new();
@@ -575,6 +576,7 @@ pub async fn speaker_page(State(app): State<App>, Extension(actor): Extension<Ac
                 let rows = ordered
                     .iter()
                     .filter(|row| row.debater.novice_status == division as i32)
+                    .filter(|row| names.contains_key(&row.debater.id))
                     .take(config.maximum as usize)
                     .enumerate()
                     .map(|(index, row)| {

@@ -334,7 +334,8 @@ def public_speaker_rankings(request):
     }
     rows = {
         slug: build_public_speaker_rows(
-            speaker_lists[slug],
+            [entry for entry in speaker_lists[slug]
+             if entry[3] is None or entry[3].ranking_public],
             config["include_speaks"],
             config["max_visible"],
         )
