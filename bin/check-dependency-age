@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check direct dependency release age for Python and NPM manifests."""
+"""Check direct dependency release age for Python, NPM and Cargo manifests."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,6 +46,13 @@ NPM_DIRECT_SECTIONS = (
     "optionalDependencies",
     "peerDependencies",
 )
+CARGO_WORKSPACE = Path("rust")
+CARGO_LOCK = CARGO_WORKSPACE / "Cargo.lock"
+CARGO_DIRECT_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+# crates.io asks API clients for an identifying User-Agent and at most one request a second.
+CRATES_IO_USER_AGENT = "mit-tab-dependency-age-check (https://github.com/MIT-Tab/mit-tab)"
+CRATES_IO_INTERVAL = 1.0
 
 
 @dataclass(frozen=True)
@@ -132,6 +140,57 @@ def direct_npm_dependencies(package_json: dict[str, Any], package_lock: dict[str
     return dependencies
 
 
+def cargo_manifest_paths() -> list[Path]:
+    return sorted(CARGO_WORKSPACE.glob("*/Cargo.toml"))
+
+
+def cargo_dependency_tables(manifest: dict[str, Any]):
+    for section in CARGO_DIRECT_SECTIONS:
+        yield section, manifest.get(section, {})
+    for target, tables in manifest.get("target", {}).items():
+        for section in CARGO_DIRECT_SECTIONS:
+            yield f"target.{target}.{section}", tables.get(section, {})
+
+
+def direct_cargo_dependencies(
+    manifests: list[dict[str, Any]], lock: dict[str, Any]
+) -> dict[tuple[str, str], Dependency]:
+    packages = lock.get("package", [])
+    registry_versions: dict[str, list[str]] = {}
+    for package in packages:
+        if package.get("source") == CRATES_IO_SOURCE:
+            registry_versions.setdefault(package["name"], []).append(package["version"])
+    members = {manifest.get("package", {}).get("name") for manifest in manifests}
+    # Cargo.lock names the version a workspace member uses whenever several are locked.
+    member_versions: dict[str, set[str]] = {}
+    for package in packages:
+        if package.get("name") in members and "source" not in package:
+            for entry in package.get("dependencies", []):
+                parts = entry.split()
+                if len(parts) > 1:
+                    member_versions.setdefault(parts[0], set()).add(parts[1])
+
+    dependencies: dict[tuple[str, str], Dependency] = {}
+    for manifest in manifests:
+        crate = manifest.get("package", {}).get("name", "workspace")
+        for section, table in cargo_dependency_tables(manifest):
+            for key, spec in table.items():
+                if isinstance(spec, dict):
+                    if "path" in spec or "git" in spec:
+                        continue
+                    name = spec.get("package", key)
+                else:
+                    name = key
+                versions = registry_versions.get(name, [])
+                candidates = [
+                    version for version in versions if version in member_versions.get(name, ())
+                ] or versions
+                version = candidates[0] if len(candidates) == 1 else None
+                dependency = Dependency("cargo", name, version, f"{crate}.{section}")
+                dependencies[dependency.key] = dependency
+    return dependencies
+
+
 def python_release_dates(lock: dict[str, Any]) -> dict[tuple[str, str], datetime]:
     dates: dict[tuple[str, str], datetime] = {}
     for package in lock.get("package", []):
@@ -161,6 +220,33 @@ def npm_release_date(name: str, version: str, timeout: int) -> datetime | None:
         return None
     published = metadata.get("time", {}).get(version)
     return parse_datetime(published) if isinstance(published, str) else None
+
+
+class CratesIo:
+    def __init__(self, timeout: int):
+        self.timeout = timeout
+        self.last_request = 0.0
+
+    def release_date(self, name: str, version: str) -> datetime | None:
+        wait = self.last_request + CRATES_IO_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self.last_request = time.monotonic()
+        url = (
+            "https://crates.io/api/v1/crates/"
+            f"{urllib.parse.quote(name, safe='')}/{urllib.parse.quote(version, safe='')}"
+        )
+        request = urllib.request.Request(
+            url, headers={"Accept": "application/json", "User-Agent": CRATES_IO_USER_AGENT}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                metadata = json.load(response)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            print(f"WARNING: could not read crates.io metadata for {name}: {exc}", file=sys.stderr)
+            return None
+        created = metadata.get("version", {}).get("created_at")
+        return parse_datetime(created) if isinstance(created, str) else None
 
 
 def load_json_file(path: Path) -> dict[str, Any]:
@@ -213,7 +299,18 @@ def load_base_dependencies(base_ref: str) -> dict[tuple[str, str], Dependency] |
     dependencies.update(
         direct_npm_dependencies(json.loads(package_json_raw), json.loads(package_lock_raw))
     )
+    dependencies.update(base_cargo_dependencies(base_ref))
     return dependencies
+
+
+def base_cargo_dependencies(base_ref: str) -> dict[tuple[str, str], Dependency]:
+    cargo_lock_raw = git_file(base_ref, CARGO_LOCK)
+    if not cargo_lock_raw:
+        return {}
+    manifests = [git_file(base_ref, path) for path in cargo_manifest_paths()]
+    return direct_cargo_dependencies(
+        [load_toml_bytes(raw) for raw in manifests if raw], load_toml_bytes(cargo_lock_raw)
+    )
 
 
 def current_dependencies() -> tuple[dict[tuple[str, str], Dependency], dict[tuple[str, str], datetime]]:
@@ -224,6 +321,9 @@ def current_dependencies() -> tuple[dict[tuple[str, str], Dependency], dict[tupl
 
     dependencies = direct_python_dependencies(pyproject, uv_lock)
     dependencies.update(direct_npm_dependencies(package_json, package_lock))
+    if CARGO_LOCK.is_file():
+        manifests = [load_toml_file(path) for path in cargo_manifest_paths()]
+        dependencies.update(direct_cargo_dependencies(manifests, load_toml_file(CARGO_LOCK)))
     return dependencies, python_release_dates(uv_lock)
 
 
@@ -255,6 +355,7 @@ def analyze(args: argparse.Namespace) -> list[Finding]:
         )
 
     npm_dates: dict[tuple[str, str], datetime | None] = {}
+    crates_io = CratesIo(args.timeout)
     findings: list[Finding] = []
     for dependency in sorted(dependencies.values(), key=lambda item: item.label):
         release_date: datetime | None
@@ -262,6 +363,8 @@ def analyze(args: argparse.Namespace) -> list[Finding]:
             release_date = None
         elif dependency.ecosystem == "python":
             release_date = python_dates.get((dependency.name, dependency.version))
+        elif dependency.ecosystem == "cargo":
+            release_date = crates_io.release_date(dependency.name, dependency.version)
         else:
             cache_key = (dependency.name, dependency.version)
             if cache_key not in npm_dates:
