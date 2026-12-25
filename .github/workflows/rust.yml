@@ -51,9 +51,10 @@ jobs:
       id-token: write # Codecov accepts this instead of a stored token.
     steps:
       - uses: actions/checkout@v4
-      - parallel:
+      - uses: ./.github/actions/rust-and-node
+      - parallel: # Shell steps only, see rust-and-node.
           - uses: ./.github/actions/setup
-          - uses: ./.github/actions/rust-server
+          - run: cargo build --locked --manifest-path rust/Cargo.toml -p mittab-server
           - uses: ./.github/actions/bundles
             with:
               mode: production
@@ -74,9 +75,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - parallel:
+      - uses: ./.github/actions/rust-and-node
+      - parallel: # Shell steps only, see rust-and-node.
           - uses: ./.github/actions/setup
-          - uses: ./.github/actions/rust-server
+          - run: cargo build --locked --manifest-path rust/Cargo.toml -p mittab-server
           - uses: ./.github/actions/bundles
             with:
               mode: production

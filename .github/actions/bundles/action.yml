@@ -1,5 +1,5 @@
 name: Build the web bundles
-description: Installs the locked npm packages and runs webpack
+description: Installs the locked npm packages and runs webpack. Needs actions/setup-node to run first
 
 inputs:
   mode:
@@ -9,10 +9,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v4
-      with:
-        node-version: 22
-        cache: npm
     - shell: bash
       run: |
         npm ci --prefer-offline --no-audit
