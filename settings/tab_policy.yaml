@@ -54,7 +54,7 @@ settings:
       - [1, "Previous Round Seeds"]
   - lenient_late:
     name: lenient_late
-    description: "The latest round where people who do not show up are given average speaks instead of speaks of 0 by default. Note: This only applies before the round. If you change this after the round was paired, it will not take effect. You can manually allow a lenient_late in the admin interface."
+    description: "The latest round where people who do not show up are given average speaks instead of speaks of 0. This setting is applied whenever standings are computed, so changing it later also re-scores no-shows in earlier rounds."
     value: 0
   - r2_random_within_brackets:
     name: r2_random_within_brackets

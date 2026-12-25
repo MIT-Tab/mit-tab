@@ -108,7 +108,7 @@ pub async fn plan(
                 Debate {
                     id,
                     teams,
-                    bubble: [gov_wins, opp_wins].contains(&f64::from(round - 1)),
+                    bubble: is_bubble(round, [gov_wins, opp_wins]),
                     strength: [
                         gov_wins.max(opp_wins),
                         gov_speaks.max(opp_speaks),
@@ -160,6 +160,14 @@ pub async fn plan(
         .await
         .map_err(|()| ChangeError::Storage)?
         .map_err(|_| ChangeError::Conflict("Could not assign an eligible chair to every debate. Check judge availability and conflicts."))
+}
+
+/// "Bubble Rounds" priority: exactly one team has exactly one loss going into
+/// `round`. Teams have debated `round - 1` times before it, byes included.
+fn is_bubble(round: i32, wins: [f64; 2]) -> bool {
+    let debated = f64::from(round - 1);
+    let [gov_one_loss, opp_one_loss] = wins.map(|team_wins| debated - team_wins == 1.0);
+    gov_one_loss != opp_one_loss
 }
 
 pub async fn save(
@@ -215,4 +223,23 @@ pub async fn save(
          WHERE r.round_number = ?",
     ).bind(round).execute(db).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bubble;
+
+    #[test]
+    fn bubble_flags_debates_where_exactly_one_team_has_one_loss() {
+        // Round 5: teams have debated four times.
+        assert!(is_bubble(5, [3.0, 2.0]));
+        assert!(is_bubble(5, [4.0, 3.0]));
+        assert!(!is_bubble(5, [4.0, 4.0]));
+        assert!(!is_bubble(5, [3.0, 3.0]));
+        assert!(!is_bubble(5, [2.0, 1.0]));
+        // Round 2: one debate so far, so only 0-1 teams have one loss.
+        assert!(is_bubble(2, [0.0, 1.0]));
+        assert!(!is_bubble(2, [1.0, 1.0]));
+        assert!(!is_bubble(2, [0.0, 0.0]));
+    }
 }
