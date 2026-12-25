@@ -70,26 +70,30 @@ pub fn dummy_verify(password: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::verify;
+    use super::{encode, random_secret, verify};
 
     #[test]
     fn only_the_right_password_opens_an_account() {
-        // One iteration keeps the test fast.
-        let tag = "ROyM/iuk2SczHFjYoqDME9bx8b2aVf2IJuvZ0qLnUd8=";
-        assert!(verify(b"right", &format!("pbkdf2_sha256$1$salt${tag}")));
-        assert!(!verify(b"wrong", &format!("pbkdf2_sha256$1$salt${tag}")));
+        let password = random_secret().unwrap();
+        let encoded = encode(password.as_bytes()).unwrap();
+        assert!(verify(password.as_bytes(), &encoded));
+        assert!(!verify(random_secret().unwrap().as_bytes(), &encoded));
+
+        let [algorithm, iterations, salt, tag] = encoded.split('$').collect::<Vec<_>>()[..] else {
+            panic!("{encoded}");
+        };
         for unusable in [
             String::new(),
             // Django stores this for an invited account that has no password yet.
             "!Yk3v0Zb8mQ2sTn5pXc7wRd9fHj1gLa4eUi6oKs0B".into(),
-            format!("md5$1$salt${tag}"),
-            format!("pbkdf2_sha256$0$salt${tag}"),
-            format!("pbkdf2_sha256$many$salt${tag}"),
-            "pbkdf2_sha256$1$salt$not base64".into(),
-            "pbkdf2_sha256$1$salt$".into(),
-            format!("pbkdf2_sha256$1$salt${tag}$extra"),
+            format!("md5${iterations}${salt}${tag}"),
+            format!("{algorithm}$0${salt}${tag}"),
+            format!("{algorithm}$many${salt}${tag}"),
+            format!("{algorithm}${iterations}${salt}$not base64"),
+            format!("{algorithm}${iterations}${salt}$"),
+            format!("{encoded}$extra"),
         ] {
-            assert!(!verify(b"right", &unusable), "{unusable:?}");
+            assert!(!verify(password.as_bytes(), &unusable), "{unusable:?}");
         }
     }
 }
