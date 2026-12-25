@@ -7,14 +7,19 @@ const CssMinimizerPlugin = require("css-minimizer-webpack-plugin");
 
 module.exports = {
   context: __dirname,
+  // Every page loads main first, so these bundles reuse the jQuery and select2 inside it
+  // instead of carrying their own copy. Without main on the page they never start.
   entry: {
     main: "./assets/js/index",
-    publicDisplay: "./assets/js/publicDisplay",
+    publicDisplay: { import: "./assets/js/publicDisplay", dependOn: "main" },
     registrationStyles: "./assets/css/registration.scss",
-    registrationPortal: "./assets/js/registration/index",
+    registrationPortal: {
+      import: "./assets/js/registration/index",
+      dependOn: "main",
+    },
     publicHome: "./assets/js/publicHome",
-    bracket : "./assets/js/bracket",
-    batchCheckin: "./assets/js/batchCheckin",
+    bracket: { import: "./assets/js/bracket", dependOn: "main" },
+    batchCheckin: { import: "./assets/js/batchCheckin", dependOn: "main" },
     tournamentTodo: "./assets/js/tournamentTodo",
     tournamentStart: "./assets/js/tournamentStart",
     emailManagement: "./assets/js/emailManagement",
