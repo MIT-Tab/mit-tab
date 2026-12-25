@@ -10,6 +10,13 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# Backtraces keep file and line numbers. For a debugger, build with CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = "s"
 lto = "fat"
