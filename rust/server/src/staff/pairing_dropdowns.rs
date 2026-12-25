@@ -79,10 +79,12 @@ async fn teams(
         .await?
     } else {
         sqlx::query_as::<_, (i32, String, bool)>(
-            "SELECT t.id, t.name, EXISTS(SELECT 1 FROM tab_round r
-                 WHERE r.round_number = ? AND t.id IN (r.gov_team_id, r.opp_team_id))
+            "SELECT t.id, t.name,
+                 EXISTS(SELECT 1 FROM tab_round r WHERE r.gov_team_id = t.id AND r.round_number = ?)
+                 OR EXISTS(SELECT 1 FROM tab_round r WHERE r.opp_team_id = t.id AND r.round_number = ?)
              FROM tab_team t ORDER BY t.name, t.id",
         )
+        .bind(detail.stage)
         .bind(detail.stage)
         .fetch_all(db)
         .await?
