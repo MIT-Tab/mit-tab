@@ -149,6 +149,13 @@ def request(port, path, *, method="GET", cookie=None, forwarded_proto=None, form
         client.close()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def fixture_same_start_for_every_test(django_db_setup, django_db_blocker):
+    # Every test empties the database when it ends, so only the first one would see the rows that migrations add.
+    with django_db_blocker.unblock():
+        call_command("flush", verbosity=0, interactive=False)
+
+
 @pytest.fixture(autouse=True)
 def isolate_tournament_settings(django_db_setup, django_db_blocker, settings, tmp_path_factory, monkeypatch):
     from mittab.libs import backup
@@ -4911,6 +4918,8 @@ def test_native_registration_create_edit_privacy_and_delete():
 
 @pytest.mark.django_db(transaction=True)
 def test_registration_portal_template_matches_django(html_assets):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     school = School.objects.create(name="North & East University")
     other = School.objects.create(name="South <West> College")
     TabSettings.set("tot_rounds", 2)
@@ -5351,6 +5360,11 @@ def test_homepage_editor_matches_django(html_assets, tmp_path):
     cookie = f"sessionid={sid}; csrftoken={csrf}"
     page = "/settings/public-homepage/"
 
+    def sort_formats(content):
+        # Pillow lists its formats in the order that earlier tests happened to load them.
+        return re.sub(rb"(?<=Allowed extensions are: )[^.]+",
+                      lambda found: b", ".join(sorted(found[0].split(b", "))), content)
+
     with patch("mittab.apps.tab.logo_utils.LOGO_UPLOAD_DIR", str(tmp_path)), rust_server(overrides={
         **html_assets, "MITTAB_UPLOADS_ROOT": str(tmp_path),
     }) as port:
@@ -5375,7 +5389,7 @@ def test_homepage_editor_matches_django(html_assets, tmp_path):
                     upload_data = {"tournament_logo": SimpleUploadedFile(*upload)} if upload else {}
                     reference = client.post(path, {**fields, **upload_data})
             assert reference.status_code == 200
-            assert_html_bytes(body, reference.content)
+            assert_html_bytes(sort_formats(body), sort_formats(reference.content))
             return body
 
         assert b"No text information yet." in compare()
@@ -7408,6 +7422,7 @@ def test_native_staff_pairing_stats_checkin_and_csv():
     TabSettings.set("cur_round", 2)
     TabSettings.set("tot_rounds", 5)
     TabSettings.set("lenient_late", 0)
+    TabSettings.set("debaters_public", 0)
 
     with rust_server() as port:
         checkin = "/pairings/quick_judge_checkin/"
@@ -10783,6 +10798,8 @@ def admin_edit_proof(body):
 
 @pytest.mark.django_db(transaction=True)
 def test_auth_admin_screens_and_mutations_match_django(html_assets, subtests):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     from django.contrib.admin.models import CHANGE, LogEntry
     from django.contrib.auth.hashers import check_password, make_password
     from django.contrib.auth.models import Permission
@@ -10961,6 +10978,8 @@ def test_auth_admin_screens_and_mutations_match_django(html_assets, subtests):
 @pytest.mark.parametrize("model", ("user", "group"))
 @pytest.mark.parametrize("mode", ("direct", "bulk"))
 def test_auth_admin_deletion_requires_current_confirmation(html_assets, model, mode):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     from django.contrib.admin.models import ADDITION, LogEntry
     from django.contrib.auth.models import Permission
 
