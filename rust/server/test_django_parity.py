@@ -6416,6 +6416,9 @@ def test_team_roster_forms_stats_and_history_match_django(html_assets, subtests)
                       "debaters": ["invalid"], "required_room_tags": ["999999"]}),
             (create, {**valid, "number_scratches": "fraction", "name": team.name,
                       "debaters": [foreign_member.id]}),
+            (create, {**valid, "name": "No Debaters", "number_scratches": "0", "debaters": []}),
+            (create, {**valid, "name": "Three Debaters", "number_scratches": "0",
+                      "debaters": [debater.id for debater in unassigned]}),
             (detail, {**valid, "debaters": []}),
             (detail, {**valid, "debaters": [foreign_member.id]}),
         )
@@ -6425,6 +6428,7 @@ def test_team_roster_forms_stats_and_history_match_django(html_assets, subtests)
                     port, path, clients[admin.username],
                     {**fields, "return_to": path, "mittab_checkins_present": "1"}, team_checkins=True,
                 )
+        assert not Team.objects.filter(name__in=("No Debaters", "Three Debaters")).exists()
 
         def request_as(user, path, fields=None, *, notice=None, stable=False):
             session = clients[user.username].cookies["sessionid"].value
@@ -6502,18 +6506,20 @@ def test_team_roster_forms_stats_and_history_match_django(html_assets, subtests)
         team.refresh_from_db()
         assert team.checked_in and team.seed == 3
 
+        *partners, solo = unassigned
         draft = {"name": "Multiple Debaters", "school": school.id, "seed": "1", "break_preference": "0",
-                 "debaters": [debater.id for debater in unassigned], "number_scratches": "2"}
+                 "debaters": [debater.id for debater in partners], "number_scratches": "2"}
         result = request_as(helper, create, draft)
         assert result[0] == 302 and result[1]["Location"] == "/"
         new_team = Team.objects.get(name=draft["name"])
-        assert set(new_team.debaters.all()) == set(unassigned) and new_team.checked_in
-        assert list(PublicRosterChange.objects.order_by("id").values_list("message", "involves_debaters"))[-4:] == [
+        assert set(new_team.debaters.all()) == set(partners) and new_team.checked_in
+        assert list(PublicRosterChange.objects.order_by("id").values_list("message", "involves_debaters"))[-3:] == [
             ("Added team “Multiple Debaters”.", False),
-            *((f"Added debater “{debater.name}” on team “Multiple Debaters”.", True) for debater in unassigned),
+            *((f"Added debater “{debater.name}” on team “Multiple Debaters”.", True) for debater in partners),
         ]
-        result = request_as(admin, create, {**draft, "name": "Team With Scratches", "debaters": []})
+        result = request_as(admin, create, {**draft, "name": "Team With Scratches", "debaters": [solo.id]})
         scratch_team = Team.objects.get(name="Team With Scratches")
+        assert scratch_team.debaters.get() == solo
         scratch_path = f"/team/{scratch_team.id}/scratches/add/2"
         assert result[0] == 302 and result[1]["Location"] == scratch_path
         assert request_as(admin, scratch_path)[1]["Location"] == scratch_path + "/"

@@ -803,7 +803,7 @@ async fn save_team(
     let members = ids(fields, "debaters")?;
     require_existing(db, "tab_roomtag", tags.iter().copied()).await?;
     require_existing(db, "tab_debater", members.iter().copied()).await?;
-    if edit.id.is_some() && !(1..=2).contains(&members.len()) {
+    if !(1..=2).contains(&members.len()) {
         return Err(Error::Invalid("Choose one or two debaters."));
     }
     if team_members_conflict(db, edit.id, &members).await? {
