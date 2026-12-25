@@ -144,4 +144,51 @@ mod tests {
         assert_eq!(Ranking::Team.order(&scores), [0, 1, 2]);
         assert_eq!(Ranking::Team.tiebreaker(&scores[0], &scores[1]), None);
     }
+
+    #[test]
+    fn a_tie_falls_to_the_next_statistic_in_the_published_order() {
+        // Higher speaks are better. Lower ranks and coin flips are better.
+        let better = |stat| match stat {
+            Stat::Ranks
+            | Stat::SingleAdjustedRanks
+            | Stat::DoubleAdjustedRanks
+            | Stat::CoinFlip => -1.0,
+            _ => 1.0,
+        };
+        let even = Score::new(&[]).unwrap();
+        let check = |ranking: Ranking, order: &[Stat]| {
+            for (at, &decisive) in order.iter().enumerate() {
+                // Ahead on one statistic and behind on every later one.
+                let mut values = vec![(decisive, better(decisive))];
+                values.extend(order[at + 1..].iter().map(|&stat| (stat, -better(stat))));
+                let ahead = Score::new(&values).unwrap();
+                assert_eq!(
+                    ranking.compare(&ahead, &even),
+                    (Ordering::Less, Some(decisive))
+                );
+            }
+        };
+        use Stat::*;
+        let adjusted = [
+            SingleAdjustedRanks,
+            DoubleAdjustedSpeaks,
+            DoubleAdjustedRanks,
+        ];
+        let team = [Wins, Speaks, Ranks, SingleAdjustedSpeaks];
+        check(
+            Ranking::Team,
+            &[&team[..], &adjusted, &[OppStrength, CoinFlip]].concat(),
+        );
+        for (single_adjusted_first, start) in [
+            (false, [Speaks, Ranks, SingleAdjustedSpeaks]),
+            (true, [SingleAdjustedSpeaks, Ranks, Speaks]),
+        ] {
+            check(
+                Ranking::Speaker {
+                    single_adjusted_first,
+                },
+                &[&start[..], &adjusted, &[CoinFlip]].concat(),
+            );
+        }
+    }
 }

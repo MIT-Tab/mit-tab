@@ -67,3 +67,33 @@ pub fn dummy_verify(password: &[u8]) {
         &mut scratch,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{encode, random_secret, verify};
+
+    #[test]
+    fn only_the_right_password_opens_an_account() {
+        let password = random_secret().unwrap();
+        let encoded = encode(password.as_bytes()).unwrap();
+        assert!(verify(password.as_bytes(), &encoded));
+        assert!(!verify(random_secret().unwrap().as_bytes(), &encoded));
+
+        let [algorithm, iterations, salt, tag] = encoded.split('$').collect::<Vec<_>>()[..] else {
+            panic!("{encoded}");
+        };
+        for unusable in [
+            String::new(),
+            // Django stores this for an invited account that has no password yet.
+            "!Yk3v0Zb8mQ2sTn5pXc7wRd9fHj1gLa4eUi6oKs0B".into(),
+            format!("md5${iterations}${salt}${tag}"),
+            format!("{algorithm}$0${salt}${tag}"),
+            format!("{algorithm}$many${salt}${tag}"),
+            format!("{algorithm}${iterations}${salt}$not base64"),
+            format!("{algorithm}${iterations}${salt}$"),
+            format!("{encoded}$extra"),
+        ] {
+            assert!(!verify(password.as_bytes(), &unusable), "{unusable:?}");
+        }
+    }
+}

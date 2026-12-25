@@ -173,6 +173,85 @@ mod tests {
         assert_eq!(required_bye_count(usize::MAX, 0), Ok(1));
     }
 
+    // Comparing Rust with Django cannot catch a rule that is wrong in both.
+    // These tests state the rules.
+
+    #[test]
+    fn first_round_byes_go_to_the_weakest_seeds_the_policy_allows() {
+        let (unseeded, free, half, full) = (0, 1, 2, 3);
+        let seeds = [full, unseeded, free, unseeded];
+        assert_eq!(first_round_bye_candidates(&seeds, 0), [0, 1, 2, 3]);
+        assert_eq!(first_round_bye_candidates(&seeds, 1), [1, 2, 3]);
+        assert_eq!(first_round_bye_candidates(&seeds, 2), [1, 3]);
+        assert_eq!(first_round_bye_candidates(&[full, free, half], 2), [1]);
+        assert_eq!(first_round_bye_candidates(&[full, half], 1), [1]);
+    }
+
+    #[test]
+    fn the_team_with_fewer_govs_or_more_opps_is_government() {
+        let sides = |gov, opp| SideHistory { gov, opp };
+        assert_eq!(government(sides(1, 2), sides(2, 1)), Government::FirstTeam);
+        assert_eq!(government(sides(2, 1), sides(1, 2)), Government::SecondTeam);
+        assert_eq!(government(sides(1, 2), sides(1, 1)), Government::FirstTeam);
+        assert_eq!(government(sides(1, 1), sides(1, 1)), Government::CoinFlip);
+    }
+
+    #[test]
+    fn every_pairing_fault_costs_its_own_penalty_and_nothing_else() {
+        // Each penalty is its own power of ten, so a total shows which ones applied.
+        let weights = PairingWeights {
+            power_pairing_multiple: -1,
+            high_opp_penalty: -10,
+            higher_opp_penalty: -100,
+            high_gov_penalty: -1_000,
+            same_school_penalty: -10_000,
+            hit_pull_up_before: -100_000,
+            hit_team_before: -1_000_000,
+        };
+        let team = |school, wins, gov, opp| PairingTeam {
+            school_id: Some(school),
+            wins,
+            sides: SideHistory { gov, opp },
+            hit_pull_up: false,
+        };
+        let pulled_up = |team| PairingTeam {
+            hit_pull_up: true,
+            ..team
+        };
+        let cost = |first, second, rematch| {
+            let ideal = PowerPairingDistance::LaterRound {
+                first_position: 0,
+                second_position: 3,
+                first_ideal_position: 3,
+                second_ideal_position: 0,
+            };
+            pairing_weight(first, second, ideal, 5, rematch, weights)
+        };
+        let (us, them) = (team(1, 2, 1, 1), team(2, 2, 1, 1));
+        assert_eq!(cost(us, them, false), 0.0);
+        assert_eq!(cost(us, them, true), -1_000_000.0);
+        assert_eq!(cost(us, team(1, 2, 1, 1), false), -10_000.0);
+        // In five rounds, a third gov or opp is one too many.
+        assert_eq!(cost(team(1, 2, 3, 0), team(2, 2, 3, 0), false), -1_000.0);
+        assert_eq!(cost(team(1, 2, 0, 3), team(2, 2, 0, 3), false), -10.0);
+        assert_eq!(cost(team(1, 2, 0, 4), team(2, 2, 0, 4), false), -110.0);
+        assert_eq!(cost(team(1, 2, 0, 4), team(2, 2, 2, 2), false), 0.0);
+        // Having hit a pull-up matters only against another weaker team.
+        let weaker = team(2, 1, 1, 1);
+        assert_eq!(cost(pulled_up(us), weaker, false), -100_000.0);
+        assert_eq!(cost(weaker, pulled_up(us), false), -100_000.0);
+        assert_eq!(cost(pulled_up(us), them, false), 0.0);
+        assert_eq!(cost(us, weaker, false), 0.0);
+
+        let seeds = PowerPairingDistance::FirstRound {
+            first_seed: 3,
+            second_seed: 0,
+            first_ideal_seed: 1,
+            second_ideal_seed: 1,
+        };
+        assert_eq!(pairing_weight(us, them, seeds, 5, false, weights), -1.5);
+    }
+
     #[test]
     fn an_empty_bye_candidate_pool_stays_empty() {
         for policy in [0, 1, 2] {

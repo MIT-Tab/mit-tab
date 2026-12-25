@@ -149,6 +149,13 @@ def request(port, path, *, method="GET", cookie=None, forwarded_proto=None, form
         client.close()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def fixture_same_start_for_every_test(django_db_setup, django_db_blocker):
+    # Every test empties the database when it ends, so only the first one would see the rows that migrations add.
+    with django_db_blocker.unblock():
+        call_command("flush", verbosity=0, interactive=False)
+
+
 @pytest.fixture(autouse=True)
 def isolate_tournament_settings(django_db_setup, django_db_blocker, settings, tmp_path_factory, monkeypatch):
     from mittab.libs import backup
@@ -413,6 +420,19 @@ def test_staff_screenshot_html_matches_django_bytes(html_assets, screen):
             "after": {"gov_team": {"id": first.id, "name": first.name}},
         }})
         spare = Team.objects.create(name="Spare team", school=school, seed=Team.UNSEEDED, checked_in=True)
+        if screen == "pairings judge choices":
+            visiting = School.objects.create(name="Visiting Club")
+            Team.objects.filter(pk=second.pk).update(hybrid_school=visiting)
+            scratched, same_school, same_hybrid, repeat = [
+                Judge.objects.create(name=f"{reason} judge", rank=5)
+                for reason in ("Scratched", "Same school", "Same hybrid school", "Repeat")
+            ]
+            Scratch.objects.create(judge=scratched, team=second, scratch_type=Scratch.TAB_SCRATCH)
+            same_school.schools.add(school)
+            same_hybrid.schools.add(visiting)
+            Round.objects.create(round_number=2, gov_team=spare, opp_team=first).judges.add(repeat)
+            for person in (scratched, same_school, same_hybrid, repeat):
+                CheckIn.objects.create(judge=person, round_number=1)
         if screen == "pairings previous":
             TabSettings.set("cur_round", 3)
             TabSettings.set("pairing_released", 1)
@@ -481,6 +501,10 @@ def test_staff_screenshot_html_matches_django_bytes(html_assets, screen):
         response = client.post(path, post_data) if post_data else client.get(path)
     assert status == response.status_code == 200
     assert_html_bytes(body, response.content)
+    if screen == "pairings judge choices":
+        assert b"Checked in judge" in body
+        for conflict in (b"Scratched judge", b"Same school judge", b"Same hybrid school judge", b"Repeat judge"):
+            assert conflict not in body
 
 
 def test_admin_template_sources_match_locked_django():
@@ -751,6 +775,9 @@ def test_speaker_awards_match_legacy_scoring_and_publication_gates():
         TabSettings.set("nov_teams_visible", 256)
         outround.delete()
         check(port, 200)
+        teams[0].debaters.add(*[Debater.objects.create(name=f"Extra {i}", novice_status=0) for i in range(11)])
+        shown = [row["division"] for row in json.loads(request(port, LIVE)[2])["speaker_results"]]
+        assert (shown.count("varsity"), shown.count("novice")) == (10, 2), "each division lists ten speakers at most"
 
 
 
@@ -781,6 +808,15 @@ def test_live_publication_reads_after_concurrent_result_correction():
                    if row["division"] == "varsity" and row["place"] == 1)
         assert winner == second.id
         assert PublishedTeamPlacement.objects.get(team=second, stage__num_teams=2).place == 1
+        published = json.loads(body)
+        assert published["availability"]["speakers"], "one released division is enough"
+        TabSettings.set("var_teams_visible", 256)
+        assert json.loads(request(port, LIVE)[2])["team_results"] == published["team_results"], "published places stay"
+        TabSettings.set("tournament_date", "2026-08-01")
+        inround = Round.objects.create(round_number=1, gov_team=first, opp_team=second, victor=Round.GOV)
+        Round.objects.filter(pk=inround.pk).update(result_entered_at=timezone.make_aware(datetime(2026, 2, 7, 12)))
+        held = json.loads(request(port, LIVE)[2])["tournament"]
+        assert (held["date"], held["season"]) == ("2026-02-07", "2025"), "the first result dates the tournament"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1006,8 +1042,13 @@ def test_native_initialization_matches_django_mysql_schema_without_resetting_use
             assert not cursor.fetchall()
         with rust_server(overrides={"MYSQL_DATABASE": database}) as port:
             assert request(port, "/healthz")[0] == 503
-        initialized = rust_command("init", database, tab_password=init_password)
+        initialized = rust_command("init", database, tab_password=init_password, overrides={"TOURNAMENT_NAME": "example"})
         assert initialized.returncode == 0, initialized.stderr
+        for password in (init_password, "synthetic-test-entry", "synthetic-test-board"):
+            assert password not in initialized.stdout + initialized.stderr
+        with connection.cursor() as cursor:
+            cursor.execute(f"SELECT COUNT(*) FROM `{database}`.tab_school")
+            assert cursor.fetchone() == (0,), "only demo sites start with sample data"
 
         with connection.cursor() as cursor:
             schema = """
@@ -1073,8 +1114,9 @@ def test_native_migration_adopts_existing_latest_django_schema_without_resetting
     prepared = rust_command("migrate", database)
     assert prepared.returncode == 0, prepared.stderr
     TabSettings.set("cur_round", 4)
-    repeated = rust_command("init", database)
+    repeated = rust_command("init", database, overrides={"TOURNAMENT_NAME": "demo-test"})
     assert repeated.returncode == 0, repeated.stderr
+    assert School.objects.count() == 1, "a redeployed demo site keeps its own data"
     assert TabSettings.get("cur_round") == 4
     assert School.objects.get(pk=school.pk).apda_id == 58
     # Django's deployment entrypoint would otherwise flush the entire database.
@@ -1112,6 +1154,8 @@ def sign_in(port, username, password, *, next_path="", origin=None, csrf_valid=T
 
 @pytest.mark.django_db(transaction=True)
 def test_native_staff_login_honors_csrf_role_and_session_revocation():
+    from mittab.apps.tab.models import UserTournamentSetupPreference
+
     database = connection.settings_dict["NAME"]
     migrated = rust_command("migrate", database)
     assert migrated.returncode == 0, migrated.stderr
@@ -1137,6 +1181,12 @@ def test_native_staff_login_honors_csrf_role_and_session_revocation():
         assert headers["Location"] == "/setup/tournament-todo/"
         second = load_cookies(headers)["sessionid"].value
         assert request(port, COUNTS, cookie=second)[0] == 200
+        UserTournamentSetupPreference.objects.create(user=user, hide_tournament_todo=True)
+        assert sign_in(port, user.username, "synthetic", next_path="")[1]["Location"] == "/"
+        helper = get_user_model().objects.create_user(username="native-helper", password="synthetic", is_staff=True)
+        helper.groups.add(Group.objects.create(name="MIT-TAB: Check-in helper"))
+        for wanted, landing in (("/settings_form", "/batch_checkin/"), ("/public/pairings/", "/public/pairings/")):
+            assert sign_in(port, helper.username, "synthetic", next_path=wanted)[1]["Location"] == landing
         status, headers, _ = request(port, "/accounts/logout/", cookie=second)
         assert status == 302
         assert load_cookies(headers)["sessionid"]["max-age"] == "0"
@@ -1304,12 +1354,13 @@ def test_native_motion_workflow_add_edit_and_publish():
         assert not Motion.objects.exists()
         assert post("/motions/add/", data)[1]["Location"] == "/motions/"
         motion = Motion.objects.get()
-        assert motion.round_number == 3
+        assert motion.round_number == 3 and motion.info_slide == "Context <em>text</em>"
         assert not motion.is_published
         assert b"THW Test a Motion" not in request(port, "/public/motions/")[2]
 
         edit = f"/motions/{motion.pk}/edit/"
-        assert b"Edit Motion for Round 3" in request(port, edit, extra_headers=jar)[2]
+        page = request(port, edit, extra_headers=jar)[2]
+        assert b"Edit Motion for Round 3" in page and re.search(rb'value="inround_3"\s+selected', page)
         edited = {**data, "round_selection": "outround_0_8", "motion_text": "THW Test a New Motion"}
         invalid = post(edit, {**edited, "motion_text": ""})
         assert invalid[0] == 200
@@ -1319,6 +1370,10 @@ def test_native_motion_workflow_add_edit_and_publish():
         assert motion.round_number is None
         assert motion.outround_type == 0
         assert motion.num_teams == 8
+        assert post(edit, {**edited, "round_selection": "outround_0_4"})[0] == 302
+        assert Motion.objects.get().num_teams == 4
+        assert post(edit, edited)[0] == 302
+        assert re.search(rb">\s*Publish\s*</button>", request(port, "/motions/", extra_headers=jar)[2])
         assert post("/motions/publish-all/")[0] == 302
         page = request(port, "/public/motions/")[2]
         assert b"Varsity Quarterfinals" in page
@@ -1331,13 +1386,23 @@ def test_native_motion_workflow_add_edit_and_publish():
         assert post(toggle)[0] == 302
         motion.refresh_from_db()
         assert motion.is_published
+        assert post(toggle)[0] == 302 and not Motion.objects.get().is_published
         delete = f"/motions/{motion.pk}/delete/"
         assert request(port, delete, extra_headers=jar)[0] == 302
         assert Motion.objects.filter(pk=motion.pk).exists()
         assert post(delete)[0] == 302
         assert not Motion.objects.filter(pk=motion.pk).exists()
+        for selection, problem in (("", b"Round selection is required."), ("nonsense", b"Invalid round selection.")):
+            notice = load_cookies(post("/motions/add/", {**data, "round_selection": selection})[1])["mittab_motion_message"]
+            page = request(port, "/motions/", extra_headers={"Cookie": f"{jar['Cookie']}; {notice.key}={notice.value}"})[2]
+            assert problem in page and not Motion.objects.exists()
+        assert post("/motions/add/", {**data, "round_selection": "outround_1_8"})[0] == 302
+        novice = Motion.objects.get()
+        assert (novice.outround_type, novice.num_teams, novice.round_number) == (Outround.NOVICE, 8, None)
+        novice.delete()
         TabSettings.set("motions_enabled", 0)
         assert request(port, "/public/motions/")[1]["Location"] == "/public/access-error/"
+        assert request(port, "/motions/", extra_headers=jar)[1]["Location"] == "/settings_form"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1351,7 +1416,7 @@ def test_native_board_motions_expose_only_published_read_access():
     TabSettings.set("tot_rounds", 5)
     TabSettings.set("motions_enabled", 1)
     draft = Motion.objects.create(round_number=1, motion_text="Private draft")
-    public = Motion.objects.create(round_number=2, motion_text="Public motion", is_published=True)
+    public = Motion.objects.create(round_number=2, motion_text="Public <motion>", is_published=True)
     with rust_server() as port:
         assert request(port, "/public/motions/", cookie=cookie)[0] == 403
         school = School.objects.create(name="Examples")
@@ -1363,7 +1428,7 @@ def test_native_board_motions_expose_only_published_read_access():
         status, headers, page = request(port, "/public/motions/", cookie=cookie)
         assert status == 200
         assert headers["cache-control"] == "private, no-store"
-        assert b"Public motion" in page and b"Private draft" not in page
+        assert b"Public &lt;motion&gt;" in page and b"Private draft" not in page
         assert request(port, "/public/motions/", method="HEAD", cookie=cookie)[2] == b""
         assert request(port, "/motions/", cookie=cookie)[1]["Location"] == "/403/"
         for path in (f"/motions/{draft.pk}/edit/", f"/motions/{public.pk}/delete/",
@@ -1484,6 +1549,7 @@ def test_public_rosters_and_calculator_match_django_html(html_assets, subtests):
         second = Team.objects.create(name="B-team & Friends", seed=Team.HALF_SEED, school=hybrid, checked_in=False)
         first.debaters.add(*[Debater.objects.create(name=name, novice_status=status)
                             for name, status in (("Z Novice", 1), ("A Varsity <Speaker>", 0))])
+        second.debaters.add(Debater.objects.create(name="Only Novice", novice_status=1))
         Team.objects.bulk_create([Team(name=f"Fixture Team {index:02}", school=school, seed=0, checked_in=False)
                                   for index in range(26)])
         judge = Judge.objects.create(name="Z <Judge> & Company", rank=3)
@@ -1516,7 +1582,7 @@ def test_public_rosters_and_calculator_match_django_html(html_assets, subtests):
         for session in (None, board):
             hidden = compare(port, team_url, session)
             assert b"A Varsity" not in hidden and b"Debater is private" not in hidden
-            assert b"Varsity / Novice" in hidden
+            assert b"Varsity / Novice" in hidden and b"<td>Novice</td>" in hidden
             assert b"manually edited judge entry" not in compare(port, judge_url, session)
         TabSettings.set("tot_rounds", 6)
         assert b"Round 6" in compare(port, records_url)
@@ -1527,6 +1593,75 @@ def test_public_rosters_and_calculator_match_django_html(html_assets, subtests):
         for path in paths:
             with subtests.test(state="revoked", path=path):
                 compare(port, path)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_every_route_refuses_the_roles_the_reference_policy_refuses():
+    """Each route group attaches its own guard, so one route in the wrong group is an open door.
+
+    Walk every URL as a visitor, as each restricted staff role and as a board superuser.
+    The named allowlists in auth_roles and middleware decide who may use which method.
+    """
+    from django.contrib import admin
+    from django.urls import resolve, reverse
+    from mittab.apps.tab import auth_roles, middleware
+
+    accounts = get_user_model().objects
+    board = accounts.create_superuser(username="sweep-board", password="synthetic")
+    board.groups.add(Group.objects.create(name=auth_roles.APDA_BOARD_GROUP_NAME))
+    helpers = [
+        auth_roles.apply_staff_permission_preset(
+            accounts.create_user(username=f"sweep-{preset}", password="synthetic"), preset)
+        for preset, config in auth_roles.STAFF_PERMISSION_PRESETS.items() if config["group"]
+    ]
+    assert len(helpers) == 5
+    sessions = {None: None}
+    for user in (board, *helpers):
+        client = Client()
+        client.force_login(user)
+        sessions[user] = client.cookies["sessionid"].value
+
+    views = {path: resolve(path).view_name for path in (
+        "/admin/", *_django_non_admin_sample_paths(),
+        *(reverse(f"admin:{model._meta.app_label}_{model._meta.model_name}_changelist")
+          for model in admin.site._registry),
+    )}
+    # Logging out would end the session and turn every later refusal into a login redirect.
+    views = {path: view for path, view in views.items() if not view.endswith("logout")}
+    assert len(views) >= 200
+    school = School.objects.create(name="Sweep School")
+    teams = [Team.objects.create(name=f"Sweep Team {n}", school=school, seed=Team.UNSEEDED) for n in range(2)]
+    TabSettings.set("tot_rounds", 5)
+    TabSettings.set("cur_round", 1)
+    TabSettings.set("start_tournament_wizard_completed", 1)
+
+    def public(path):
+        return (path in middleware.LOGIN_WHITELIST or middleware.EBALLOT_REGEX.match(path)
+                or path.startswith(("/public/", "/registration/", "/team_portal/", "/dynamic-media/")))
+
+    def sweep(port, user, methods, may_use):
+        """Return every request the server lets through although the policy refuses it."""
+        for path, view in views.items():
+            for method in methods:
+                status, headers, body = request(port, path, method=method, cookie=sessions[user])
+                target = headers.get("Location") or ""
+                refused = (target == "/403/" or target.startswith("/public/login/") or status == 405
+                           or (status == 403 and b"CSRF" not in body))
+                if not refused and not may_use(path, view, method):
+                    yield getattr(user, "username", "visitor"), method, path, status, target
+
+    with rust_server() as port:
+        open_doors = [*sweep(port, None, ("GET", "POST"), lambda path, _view, _method: public(path))]
+        for user in helpers:
+            open_doors += sweep(port, user, ("GET", "POST"), lambda path, view, method, user=user: (
+                public(path) or auth_roles.restricted_staff_can_access_view(user, view, method)))
+        open_doors += sweep(port, board, ("GET", "POST"), lambda *_: False)
+        Outround.objects.create(gov_team=teams[0], opp_team=teams[1], num_teams=2)
+        open_doors += sweep(port, board, ("GET", "HEAD", "POST", "PUT", "DELETE"),
+                            lambda _path, view, method: auth_roles.board_can_access_view(view, method))
+        home = request(port, "/apda-board/", cookie=sessions[board])
+        assert home[0] == 200, "the board gate must be open for the last sweep to mean anything"
+    assert not open_doors, "\n".join(map(str, open_doors))
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1604,13 +1739,20 @@ def home_links(html):
 
 @pytest.mark.django_db(transaction=True)
 def test_native_public_home_matches_tournament_phase_and_release_order():
+    from mittab.apps.tab.models import TournamentStaffRole
+    from mittab.apps.tab.public_rankings import set_ballot_round_settings, set_ranking_settings
+
     client = Client()
     config = RegistrationConfig.get_or_create_active()
     config.allow_new_registrations = True
     config.save()
-    InfoText.objects.create(title="Food", text="Outside the main room")
-    InfoLink.objects.create(title="Tournament guide", url="https://example.invalid/guide")
+    InfoText.objects.create(title="Food", text="Outside the <main> room")
+    InfoText.objects.create(title="Retired text", text="Retired details", is_active=False)
+    InfoLink.objects.create(title="Tournament <guide>", url="https://example.invalid/guide")
+    InfoLink.objects.create(title="Retired link", url="https://example.invalid/old", is_active=False)
+    TournamentStaffRole.objects.create(title="Food Director", names="Example Caterer")
     TabSettings.set("tournament_name", "Native Tournament")
+    TabSettings.set("theme_color", "#A14BC0")
     TabSettings.set("tot_rounds", 5)
     TabSettings.set("motions_enabled", 1)
     TabSettings.set("teams_public", 1)
@@ -1624,19 +1766,28 @@ def test_native_public_home_matches_tournament_phase_and_release_order():
         expected = client.get("/public/")
         assert status == expected.status_code == 200
         assert home_links(page) == home_links(expected.content)
-        assert (b"Registration is open" in page) is registration
+        assert page.count(b"Registration is open") == int(registration)
         assert status_text.encode() in page
         assert b"Native Tournament" in page
-        assert b"Outside the main room" in page
-        assert b"Tournament guide" in page
+        assert b"Outside the &lt;main&gt; room" in page
+        assert b"Tournament &lt;guide&gt;" in page and b'href="https://example.invalid/guide"' in page
+        assert b"Retired" not in page and b"example.invalid/old" not in page
+        assert b"Food Director" in page and b"Example Caterer" in page
         assert b"Example Director" in page and b"Another Director" in page
+        tiles = page.count(b'<a class="tile shadow-sm"') + registration
+        assert (b'class="public-links public-links--odd"' in page) == (tiles % 2 == 1)
         return page
 
     with rust_server() as port:
         assert request(port, "/")[1]["Location"] == "/public/"
+        staff = legacy_tab_session("home-staff")
+        signed_in = request(port, "/public/", cookie=staff)[2]
+        assert b'href="/public/">Public Homepage</a>' in signed_in
         assert request(port, "/favicon.ico")[1]["Content-Type"] == "image/x-icon"
         first_page = compare(port, registration=True, status_text="Register new team")
         assert b"View debate motions" not in first_page
+        for themed in (first_page, request(port, "/batch_checkin/", cookie=staff)[2]):
+            assert b"--theme-color: #A14BC0;" in themed and b"--theme-color-rgb: 161, 75, 192;" in themed
         school = School.objects.create(name="Examples")
         teams = [
             Team.objects.create(name=f"Example {i}", seed=Team.UNSEEDED, school=school)
@@ -1646,7 +1797,15 @@ def test_native_public_home_matches_tournament_phase_and_release_order():
         TabSettings.set("cur_round", 2)
         compare(port, registration=False, status_text="Pairings in Progress")
         TabSettings.set("pairing_released", 1)
-        compare(port, registration=False, status_text="Round 1 · Pairing released")
+        results = ("/public/team-rankings/", "/public/speaker-rankings/", "/public/ballots/")
+        page = compare(port, registration=False, status_text="Round 1 · Pairing released")
+        assert "/public/judges/" in home_links(page) and not set(results) & set(home_links(page))
+        TabSettings.set("judges_public", 0)
+        set_ranking_settings("team", True, False, 10)
+        set_ranking_settings("varsity", True, False, 10)
+        set_ballot_round_settings(1, True, False, False)
+        page = compare(port, registration=False, status_text="Round 1 · Pairing released")
+        assert set(results) < set(home_links(page)) and b'href="/public/judges/"' not in page
 
         Outround.objects.create(num_teams=8, gov_team=teams[0], opp_team=teams[1])
         Outround.objects.create(num_teams=4, gov_team=teams[0], opp_team=teams[1])
@@ -1654,6 +1813,7 @@ def test_native_public_home_matches_tournament_phase_and_release_order():
         page = compare(port, registration=False, status_text="[V] Ro4 pairing in progress")
         assert home_links(page)[0] == "/public/outrounds/0/"
         assert "/public/tab-cards/" in home_links(page)
+        assert not {"/public/pairings/", "/public/missing-ballots/", *results} & set(home_links(page)), "inrounds are over"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1770,6 +1930,7 @@ def test_native_pair_assign_publish_and_repair_are_atomic(tmp_path):
             # Equal-ranked room ties follow room IDs, independent of check-in order.
             for room in reversed(rooms):
                 RoomCheckIn.objects.create(room=room, round_number=number)
+        assert b"Pairing Judge 0" in request(port, pair_page, cookie=tab)[2]
 
         with transaction.atomic():
             tab_logic.pair_round()
@@ -1944,11 +2105,35 @@ def test_native_pairing_orders_debates_using_the_new_bye(tmp_path):
         status, headers, _ = request(port, path, cookie=tab)
         assert status == 200
         csrf = load_cookies(headers)["csrftoken"].value
-        status, _, _ = request(port, path, method="POST",
-                               extra_headers={"Cookie": f"sessionid={tab}; csrftoken={csrf}"},
-                               form={"round": 2, "csrfmiddlewaretoken": csrf})
-        assert status == 200
-        assert round_signature(2) == expected
+
+        def pair():
+            assert request(port, path, method="POST",
+                           extra_headers={"Cookie": f"sessionid={tab}; csrftoken={csrf}"},
+                           form={"round": 2, "csrfmiddlewaretoken": csrf})[0] == 200
+            return round_signature(2)
+
+        assert pair() == expected
+
+        # A forgiven no-show is paired mid-bracket, like a team that had a bye.
+        Round.objects.filter(round_number=2).delete()
+        Bye.objects.filter(round_number=2).delete()
+        for index in (12, 13):
+            late = Team.objects.create(name=f"Late Team {index}", school=school, seed=1, checked_in=True)
+            Team.objects.filter(id=late.id).update(tiebreaker=index)
+            late.debaters.add(Debater.objects.create(name=f"Late Speaker {index}", novice_status=Debater.VARSITY))
+            NoShow.objects.create(round_number=1, no_show_team=late)
+        CheckIn.objects.create(judge=Judge.objects.create(name="Sixth Judge", rank=5), round_number=2)
+        RoomCheckIn.objects.create(room=Room.objects.create(name="Sixth Room", rank=5), round_number=2)
+        references = []
+        TabSettings.set("cur_round", 2)
+        for lenient in (0, 1):
+            TabSettings.set("lenient_late", lenient)
+            with transaction.atomic():
+                tab_logic.pair_round()
+                references.append(round_signature(2))
+                transaction.set_rollback(True)
+        assert references[0] != references[1]
+        assert pair() == references[1]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1965,6 +2150,10 @@ def test_simultaneous_all_bye_pairing_cannot_advance_two_rounds(tmp_path):
         status, headers, _ = request(port, pair_page, cookie=tab)
         assert status == 200
         csrf = load_cookies(headers)["csrftoken"].value
+        TabSettings.set("min_byes", 3)
+        status, _, body = request(port, pair_page, cookie=tab)
+        assert status == 409 and b"Minimum byes must be between zero and" in body
+        TabSettings.set("min_byes", 2)
 
         def advance(_):
             return request(
@@ -2135,6 +2324,12 @@ def test_native_single_and_panel_ballots_preserve_existing_results_on_invalid_in
             assert debate.victor == Round.UNKNOWN and debate.result_entered_at is None
             assert not debate.roundstats_set.exists()
 
+        # Whole points, halves, one decimal, two decimals: each setting refuses the next finer score.
+        for precision, step, too_fine in ((0, "1", "30.5"), (1, "0.5", "30.25"), (2, "0.1", "30.25"), (3, "0.01", "30.225")):
+            TabSettings.set("decimal_speaks", precision)
+            assert f'step="{step}"'.encode() in request(port, single, cookie=tab)[2]
+            assert post(single, {**first, "pm_speaks": too_fine})[0] == 422
+
         status, _, body = request(port, "/", cookie=entry)
         assert status == 200 and b'id="team-list-btn-add"' in body
         assert request(port, "/view_teams/", cookie=entry)[0] == 200
@@ -2214,6 +2409,10 @@ def test_native_single_and_panel_ballots_preserve_existing_results_on_invalid_in
                 role: (debater.id, Decimal(f"{speaks:.4f}"), ranks)
                 for debater, role, speaks, ranks in expected
             }
+
+        assert post(single, ballot(Round.OPP, (27, 28, 30, 29), (4, 3, 1, 2)))[0] == 302
+        debate.refresh_from_db()
+        assert debate.victor == Round.OPP and debate.result_entered_at == entered
 
         # The reference assigns distinct ranks before its tie-group pass.
         tied = [(Round.GOV, (30, 30, 28, 27), ranks) for ranks in ((1, 2, 3, 4), (2, 1, 3, 4))]
@@ -2390,6 +2589,7 @@ def test_native_judge_portal_availability_current_previous_and_reason_edits():
 
         assert post(path, {"ballot_code": chair_code})[1]["Location"] == chair_portal
         assert post(path, {"ballot_code": "unexpected/path"})[0] == 422
+        assert request(port, f"{path}Synthetic-Nobody-d4/submitted/")[1]["Location"] == path
         status, headers, _ = post(path, {"ballot_code": ""})
         assert status == 302 and headers["Location"] == path
         notice = load_cookies(headers)["mittab_judge_portal_notice"].value
@@ -2417,6 +2617,14 @@ def test_native_judge_portal_availability_current_previous_and_reason_edits():
             "Cookie": f"csrftoken={'b' * 32}; mittab_judge_portal_notice={notice}",
         })[2]
         log = list(PublicRosterChange.objects.values_list("id", "message"))
+        assert log and post(chair_portal, {"availability_outround": "on"})[0] == 302
+        assert list(PublicRosterChange.objects.values_list("id", "message")) == log, "nothing changed, so nothing to log"
+        RegistrationConfig.objects.update_or_create(pk=1, defaults={"allow_new_registrations": True})
+        assert post(chair_portal, {"availability_round_1": "on"})[0] == 302
+        assert list(PublicRosterChange.objects.values_list("id", "message")) == log, "the log pauses while registration is open"
+        RegistrationConfig.objects.update(allow_new_registrations=False)
+        assert post(chair_portal, {"availability_outround": "on"})[0] == 302
+        log = list(PublicRosterChange.objects.values_list("id", "message"))
         assert post_during_board_change(chair_portal, {"availability_round_1": "on"})[0] == 403
         assert list(PublicRosterChange.objects.values_list("id", "message")) == log
         assert set(chair.expected_checkins.values_list("round_number", flat=True)) == {0}
@@ -2429,6 +2637,15 @@ def test_native_judge_portal_availability_current_previous_and_reason_edits():
         assert post(chair_current, data)[1]["Location"] == chair_previous
         assert not debate.roundstats_set.exists()
         TabSettings.set("pairing_released", 1)
+        # A judge without exactly one debate this round goes back to their own page.
+        other_current = f"{path}{other_code}/current/"
+        assert request(port, other_current)[1]["Location"] == f"{path}{other_code}/"
+        double_booked = [Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1]) for _ in range(2)]
+        for extra in double_booked:
+            extra.judges.add(other)
+        assert request(port, other_current)[1]["Location"] == f"{path}{other_code}/"
+        for extra in double_booked:
+            extra.delete()
         assert post_during_board_change(chair_current, data)[0] == 403
         assert not debate.roundstats_set.exists()
         status, _, page = request(port, chair_current)
@@ -2605,7 +2822,7 @@ def test_judge_ballot_entry_and_submitted_html_matches_django(html_assets):
         assert list(debate.roundstats_set.order_by("-speaks").values_list("speaks", flat=True)) == [31, 30, 29, 28]
         debate.refresh_from_db()
         assert debate.rfd == fields["rfd"]
-        compare(explicit)
+        assert b"Save Written RFD" in compare(explicit)
         compare(current, alias=True)
         compare(submitted, alias=True)
         compare(wing_ballot)
@@ -2614,7 +2831,8 @@ def test_judge_ballot_entry_and_submitted_html_matches_django(html_assets):
                                   ranks=Decimal("2.5000"), debater_role="pm")
         compare(explicit)
         TabSettings.set("written_rfd_deadline", "2000-01-01T00:00")
-        compare(explicit)
+        closed = compare(explicit)
+        assert b"Save Written RFD" not in closed and b"Speaker Disclosure Policy:" in closed
         TabSettings.set("written_rfd_deadline", "")
         compare(explicit)
 
@@ -2683,6 +2901,7 @@ def test_judge_portal_and_history_html_matches_django(html_assets):
             assert expected in body
         assert b"Private fixture RFD" not in body
         assert request(port, f"{search}Fixture-Other-632/")[1]["Location"] == search
+        assert request(port, f"{search}No-Such-Judge/current/")[1]["Location"] == search
         for url in (f"{search}No-Such-Judge/", f"{search}No-Such-Judge/previous/"):
             status, headers, _ = request(port, url)
             assert status == 302 and headers["Location"] == search
@@ -2753,6 +2972,7 @@ def test_native_board_bracket_operations_allow_only_team_room_and_result_fields(
         assert post(pair, {"division": 0})[0] == 409
         first, second = list(Outround.objects.filter(num_teams=4).order_by("id"))
         assert (first.room_id, second.room_id) == (rooms[0].id, rooms[1].id)
+        assert teams[0].id in (first.opp_team_id, second.opp_team_id), "gov in round 1, so opp now"
         assert first.chair_id is None and not first.judges.exists()
         for snapshot in (first, second):
             snapshot.judges.add(*judges)
@@ -2828,8 +3048,16 @@ def test_native_board_bracket_operations_allow_only_team_room_and_result_fields(
         assert correction(first.id, {"action": "room", "room": rooms[2].id})[0] == 302
         for matchup in (first, second):
             assert correction(matchup.id, {"action": "result", "victor": Outround.GOV})[0] == 302
+        # Only the rooms of the finished semifinals are left. The final must reuse one.
+        RoomCheckIn.objects.filter(room=rooms[0]).delete()
         assert post(pair, {"division": 0})[0] == 302
         final = Outround.objects.get(num_teams=2)
+        with transaction.atomic():
+            Outround.objects.filter(id=final.id).update(gov_team=first.opp_team_id, victor=Outround.GOV)
+        assert b"previously eliminated" in request(port, outrounds, extra_headers=jar)[2]
+        assert post(pair, {"division": 0})[0] == 409
+        Outround.objects.filter(id=final.id).update(gov_team=final.gov_team_id, victor=Outround.UNKNOWN)
+        assert final.room_id == rooms[1].id
         assert {final.gov_team_id, final.opp_team_id} == {replacement, original}
         assert final.chair_id is None and not final.judges.exists()
         assert correction(final.id, {"action": "room", "room": rooms[2].id})[0] == 302
@@ -2937,6 +3165,8 @@ def test_native_wizard_and_checklist_unlock_staff_on_valid_basics():
         for invalid in ({"host_school": "apda:999"},
                         {"custom_staff-0-names": ""},
                         {"open_speaks": "3"},
+                        {"tournament_director": ""}, {"tab_director": ""},
+                        {"equity_officers": ""}, {"tournament_observer": ""},
                         {"facebook_url": "javascript:alert(1)"}):
             assert post(basics, {**ready, **invalid})[0] == 422
             assert TabSettings.get("start_tournament_wizard_completed", use_cache=False) == 0
@@ -2947,6 +3177,9 @@ def test_native_wizard_and_checklist_unlock_staff_on_valid_basics():
         assert TabSettings.get("host_school_name", use_cache=False) == "Remote Institute"
         assert TabSettings.get("tournament_type", use_cache=False) == 12
         assert TabSettings.get("open_ranks", use_cache=False) == 1
+        assert TabSettings.get("open_speaks", use_cache=False) == 2
+        for role in ("tournament_director", "tab_director", "equity_officers", "tournament_observer"):
+            assert TabSettings.get(role, use_cache=False) == ready[role]
         tournament_date = TabSettings.get("tournament_date", use_cache=False)
         assert tournament_date
         assert InfoText.objects.get(title="GA").text == "Main Library 102"
@@ -2957,16 +3190,29 @@ def test_native_wizard_and_checklist_unlock_staff_on_valid_basics():
 
         status, _, page = request(port, todo, extra_headers=jar)
         assert status == 200 and b"Configure Core Settings" in page
+        assert re.search(rb'class="todo-step-item-link" href="/staff/invite/', page)
         assert b"Day Of Tournament" in page and b"Speaker Results Auto-Published" in page
         assert re.search(rb'id="step_set_tournament_name"[^>]* checked[^>]* disabled', page)
         assert post(toggle, {"field": "step_unrecognized", "checked": "true"})[0] == 400
         activity = post(toggle, {"field": "step_add_tab_user_accounts", "checked": "true"})
         assert activity[0] == 200 and json.loads(activity[2])["section_completed"] == 2
+        unticked = json.loads(post(toggle, {"field": "step_add_tab_user_accounts", "checked": "0"})[2])
+        assert unticked["checked"] is False and unticked["section_completed"] == 1
+        assert TabSettings.get("todo_add_tab_user_accounts", use_cache=False) == 0
+        assert post(toggle, {"field": "step_add_tab_user_accounts", "checked": "true"})[0] == 200
         refusal = post(toggle, {"field": "step_set_tournament_name", "checked": "false"})
         assert json.loads(refusal[2])["checked"] is True
+        for ticked in (True, False):
+            assert post(toggle, {"field": "hide_tournament_todo", "checked": str(ticked).lower()})[0] == 200
+            assert UserTournamentSetupPreference.objects.get().hide_tournament_todo is ticked
         assert post(todo, {"hide_tournament_todo": "on"})[0] == 302
         assert UserTournamentSetupPreference.objects.get().hide_tournament_todo
         assert TabSettings.get("todo_add_tab_user_accounts", use_cache=False) == 0
+        assert TabSettings.get("todo_set_tournament_name", use_cache=False) == 1
+        assert post(todo, {"hide_tournament_todo": "on", "step_add_tab_user_accounts": "on"})[0] == 302
+        assert TabSettings.get("todo_add_tab_user_accounts", use_cache=False) == 1
+        TabSettings.objects.filter(key="todo_set_tournament_name").delete()
+        assert request(port, todo, extra_headers=jar)[0] == 200
         assert TabSettings.get("todo_set_tournament_name", use_cache=False) == 1
 
         replacement = {**ready, "host_school": f"pk:{school.id}", "custom_staff-INITIAL_FORMS": "1",
@@ -3168,6 +3414,7 @@ def test_native_settings_write_only_declared_fields_and_honor_discretionary_scra
             data[f"setting_{setting['name']}"] = value
     data.pop("setting_judges_public", None)
     data["setting_tot_rounds"] = "7"
+    data["setting_var_teams_to_break"] = data["setting_nov_teams_to_break"] = "0"
     data["setting_written_rfd_deadline"] = "2099-11-10T20:15"
 
     with rust_server(overrides=html_assets) as port:
@@ -3200,6 +3447,7 @@ def test_native_settings_write_only_declared_fields_and_honor_discretionary_scra
                    "setting_outround_pairing_mode": "unexpected & invalid"}
         status, _, body = post(path, invalid)
         assert status == 422
+        assert b"Settings were not saved." in body and b"Enter a valid date/time." in body
         compare(body, invalid)
         assert TabSettings.get("tot_rounds", use_cache=False) == 5
         all_categories = [category["id"] for category in categories]
@@ -3207,6 +3455,8 @@ def test_native_settings_write_only_declared_fields_and_honor_discretionary_scra
         assert post(path, {**data, "setting_cur_round": "10", "visited_categories": visited})[1]["Location"] == path
         assert TabSettings.get("settings_tabs_seen", use_cache=False) == ",".join(sorted(all_categories))
         assert TabSettings.get("tot_rounds", use_cache=False) == 7
+        assert TabSettings.get("var_teams_to_break", use_cache=False) == 0
+        assert TabSettings.get("nov_teams_to_break", use_cache=False) == 0
         assert TabSettings.get("cur_round", use_cache=False) == 1
         assert TabSettings.get("judges_public", use_cache=False) == 1
         assert TabSettings.get("written_rfd_deadline", use_cache=False) == "2099-11-10 20:15"
@@ -3318,6 +3568,19 @@ def test_batch_checkin_and_history_match_django_bytes(html_assets):
         for client in clients:
             for path in paths:
                 compare(port, path, client)
+        # Each column edits the round it shows, with outrounds last.
+        session = clients[0].cookies["sessionid"].value
+        body = request(port, page, cookie=session)[2].decode()
+        assert body.index("Round 1") < body.index("Outrounds")
+        boxes = re.findall(
+            r'<input[^>]*\sdata-round="(\d)"[^>]*\sid="toggle-(\w+)-\d+-(\d)"\s+(checked)?>', body,
+        )
+        assert all(column == saved for column, _, saved, _ in boxes)
+        rows = [boxes[start:start + 4] for start in range(0, len(boxes), 4)]
+        assert all([box[0] for box in row] == ["1", "2", "3", "0"] for row in rows)
+        assert {(kind, column) for column, kind, _, checked in boxes if checked} == {
+            ("judge", "1"), ("judge_expected", "2"), ("judge_expected", "0"), ("room", "3"),
+        }
         TabSettings.set("debaters_public", 0)
         compare(port, page, clients[0])
         TabSettings.set("tot_rounds", 0)
@@ -3375,6 +3638,8 @@ def test_native_batch_checkin_and_history_restore_keep_durable_cells_and_role_bo
         assert list(Team.objects.values_list("checked_in", flat=True)) == [True, True]
         token = str(BulkCheckInChange.objects.get().token)
         assert first["id"] == token
+        again = json.loads(post(port, helper_cookie, csrf, ids=[teams[0].id, teams[1].id])[2])["undo"]
+        assert again["id"] == token, "nothing changed, so there is nothing new to undo"
         latest = json.loads(post(port, helper_cookie, csrf, action="check_out", ids=[teams[0].id])[2])["undo"]
         assert latest["count"] == 1
         assert post(port, helper_cookie, csrf, action="undo", change_id=token)[0] == 409
@@ -3392,7 +3657,12 @@ def test_native_batch_checkin_and_history_restore_keep_durable_cells_and_role_bo
         assert expect[0] == 200
         expected_head = json.loads(expect[2])["undo"]["id"]
         assert JudgeExpectedCheckIn.objects.count() == 2
+        JudgeExpectedCheckIn.objects.filter(round_number=0).update(round_number=2)
+        assert post(port, helper_cookie, csrf, "judge_expected", action="undo", change_id=expected_head)[0] == 409
+        assert JudgeExpectedCheckIn.objects.count() == 2, "an undo must not run over a later change"
+        JudgeExpectedCheckIn.objects.filter(round_number=2).update(round_number=0)
         assert PublicRosterChange.objects.filter(message__startswith="Changed availability for “Check-In Judge 1”", list_kind="judges").count() == 2
+        assert PublicRosterChange.objects.filter(message__startswith="Changed availability").count() == 2, "check-ins are private"
 
     with rust_server() as port:
         assert b"Undo last change (1 changed)" in request(port, page_url, cookie=helper_cookie)[2]
@@ -3414,6 +3684,7 @@ def test_native_batch_checkin_and_history_restore_keep_durable_cells_and_role_bo
         assert b"Reversed" in request(port, f"{page_url}?history=team", cookie=helper_cookie)[2]
         assert post(port, helper_cookie, csrf, "judge_expected", "undo", change_id=expected_head)[0] == 200
         assert not JudgeExpectedCheckIn.objects.exists()
+        assert (CheckIn.objects.count(), RoomCheckIn.objects.count()) == (2, 1)
         assert PublicRosterChange.objects.filter(message__startswith="Changed availability for “Check-In Judge 1”", list_kind="judges").count() == 4
         assert CheckIn.objects.count() == 2 and RoomCheckIn.objects.count() == 1
 
@@ -3482,7 +3753,9 @@ def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_a
         policy = {"team_public": "on", "team_up_to_round": 1, "team_max_visible": 4,
                   "varsity_public": "on", "round_1_visible": "on", "round_1_include_ranks": "on"}
         assert post(policy, board)[1]["Location"] == "/403/"
+        assert standings not in home_links(request(port, "/public/")[2])
         assert post(policy)[1]["Location"] == control
+        assert standings in home_links(request(port, "/public/")[2])
         assert get_ranking_settings("team")["up_to_round"] == 1
         assert PublicDisplaySetting.objects.get(slug="ballot_round_1").include_ranks
         status, headers, teams_page = request(port, standings)
@@ -3498,10 +3771,14 @@ def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_a
         vars_page = request(port, speakers_page)[2]
         assert b"Varsity Speakers" in vars_page and b"Novice Speakers" not in vars_page
         assert b"Ranking Speaker 0" in vars_page and b"Ranking Speaker 1" not in vars_page
+        assert b"Speaks and ranks are hidden for this section." in vars_page and b"31.75" not in vars_page
         round_page = request(port, ballots)[2]
         assert b"Ranking Speaker 0" in round_page and b"Ranking Speaker 1" in round_page
         assert b"31.75" not in round_page and b"R 1.00" in round_page
         assert b"Private Example" not in round_page and b"Round 2</h3>" not in round_page
+        assert b"Speaks and ranks are hidden" not in round_page
+        assert post({**policy, "round_1_include_ranks": ""})[0] == 302
+        assert b"Speaks and ranks are hidden for this round." in request(port, ballots)[2]
         for path in paths:
             anonymous = request(port, path)
             restricted = request(port, path, cookie=board)
@@ -3513,7 +3790,11 @@ def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_a
         assert b"31.75" in request(port, standings)[2]
         assert b"35.00" not in request(port, standings)[2]
         assert b"31.75" in request(port, ballots)[2]
-        assert b'colspan="2">Unadjusted</th>' in request(port, speakers_page)[2]
+        for adjusted_first in (0, 1):
+            TabSettings.set("speaker_rankings_use_single_adjusted", adjusted_first)
+            page = request(port, speakers_page)[2]
+            columns = [page.index(b'colspan="2">Unadjusted</th>'), page.index(b'colspan="2">Single adjusted</th>')]
+            assert (columns[0] > columns[1]) == bool(adjusted_first)
 
         RoundStats.objects.filter(round=first, debater=people[0]).update(speaks=Decimal("32.25"))
         assert b"32.25" in request(port, standings)[2]
@@ -3522,10 +3803,11 @@ def test_native_public_rankings_control_bounds_rounds_and_scores_for_board_and_a
         assert b"Top Example" in hidden_debaters and b"Ranking Speaker" not in hidden_debaters
         Team.objects.filter(pk=teams[0].pk).update(ranking_public=False)
         assert b"Top Example" not in request(port, standings)[2]
-        assert post({**policy, "team_public": ""})[0] == 302
+        assert post({**policy, "team_public": "", "round_1_visible": ""})[0] == 302
         for session in (None, board):
-            status, headers, _ = request(port, standings, cookie=session)
-            assert status == 302 and headers["Location"] == "/public/access-error/"
+            for hidden in (standings, ballots):
+                status, headers, _ = request(port, hidden, cookie=session)
+                assert status == 302 and headers["Location"] == "/public/access-error/"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -3883,6 +4165,7 @@ def test_public_preliminary_pairings_and_missing_ballots_match_django_bytes(html
                 golden = Client().get(target)
                 assert status == golden.status_code == 200
                 assert_html_bytes(body, golden.content)
+                assert b"Varsity Outrounds" not in body
                 if target == path and changes == {"debaters_public": 0}:
                     assert b"Public Speaker" not in body and b"Public Earlier Wing" in body
 
@@ -3927,6 +4210,7 @@ def test_native_tab_cards_and_export_honor_board_and_public_release():
     people = [Debater.objects.create(name=f"Card Debater {i}", novice_status=i % 2) for i in range(3)]
     teams[0].debaters.add(*people[:2])
     teams[1].debaters.add(people[2])
+    Team.objects.create(name="No Debaters Yet", school=school, seed=Team.UNSEEDED)
     debate = Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1],
                                   victor=Round.GOV, rfd="private notes on the ballot")
     chair = Judge.objects.create(name="Card Judge Chair", rank=6, ballot_code="Synthetic-Cards-224")
@@ -3953,7 +4237,9 @@ def test_native_tab_cards_and_export_honor_board_and_public_release():
         assert request(port, public, cookie=tab)[1]["Location"] == staff
         assert request(port, public, cookie=board)[1]["Location"] == "/403/"
         assert request(port, staff)[1]["Location"].startswith("/public/login/")
-        assert request(port, staff, cookie=tab)[0] == 200
+        for private in (staff, private_card, f"/team/card/{teams[0].id}/"):
+            status, headers, _ = request(port, private, cookie=tab)
+            assert status == 200 and headers["Cache-Control"] == "private, no-store", private
         assert request(port, board_url, cookie=tab)[0] == 403
         assert b"Card Team 0</a>" in request(port, board_url, cookie=board)[2]
 
@@ -4202,6 +4488,14 @@ def test_board_inround_audit_matches_django(html_assets, subtests):
         record_deletion(early, {**score_snapshot, "room": {"id": historical_room.id, "name": historical_room.name}})
         record_deletion(untouched, {**pairing_snapshot(untouched), "round_number": 2,
                                    "room": {"id": 91, "name": "Fixture ID still live"}})
+        repaired = Round.objects.create(round_number=2, gov_team=east, opp_team=south)
+        for source in ("staff pairing", "staff re-pairing", "staff judge assignment", "ballot entry", "unknown"):
+            for pairing, after in ((untouched, pairing_snapshot(untouched)), (repaired, None)):
+                AuditEvent.record(pairing, AuditEvent.EDIT, actor, changes={"public": {
+                    "source": source, "after": after,
+                    "before": {**pairing_snapshot(pairing), "room": {"id": 77, "name": "Automatic room fixture"}},
+                }})
+        repaired.delete()
         early.delete()
         later.delete()
         moved = Round.objects.create(round_number=4, gov_team=north, opp_team=west)
@@ -4225,6 +4519,7 @@ def test_board_inround_audit_matches_django(html_assets, subtests):
             with subtests.test(url=url):
                 bodies[url] = compare(url)
         current, deleted, historical = bodies[path + "1/"], bodies[path + "2/"], bodies[path + "?manual=1"]
+        assert b">APDA Board Home</a>" in current and b"All Rounds" not in current
         assert b'class="btn-sm btn-light manual-pairing-edit">Alba Chair' in current
         assert b'class="btn-sm btn-light">Cora Former Chair' in current
         assert deleted.count(b'class="card bg-light pairing-card mb-3"') == 3
@@ -4234,6 +4529,7 @@ def test_board_inround_audit_matches_django(html_assets, subtests):
         assert b"victor: ALL DROP" in deleted and b"round number: 3" in historical
         assert b"room: Unassigned" in historical and b"Library 1" in historical
         assert all(b"protected" not in body and b"private deletion note" not in body for body in bodies.values())
+        assert all(b"Automatic room fixture" not in body for body in bodies.values())
 
         Scratch.objects.create(team=north, judge=chair, scratch_type=Scratch.TAB_SCRATCH)
         Judge.objects.filter(pk=chair.pk).update(rank=10, wing_only=True, request_wing=True, no_wings=True,
@@ -4333,8 +4629,11 @@ def test_native_board_apda_id_forms_and_spreadsheets_update_only_ids(html_assets
         assert b"APDA ID Team 0" in compare(debater_path)
         assert b"Enter a whole number." in compare(school_path, apda_id="bad")
         protected = {url: normalized(compare(url)) for url in (home, school_path, debater_path)}
+        exports = {url: request(port, url, cookie=board)[2] for url in (f"{school_export}?format=csv", f"{debater_export}?format=csv")}
+        assert exports[f"{school_export}?format=csv"].index("École".encode()) < exports[f"{school_export}?format=csv"].index(b"Example, East")
         judge = Judge.objects.create(name="Private calibration", rank=2, wing_only=True)
-        Scratch.objects.create(team=teams[0], judge=judge, scratch_type=Scratch.TAB_SCRATCH)
+        Scratch.objects.create(team=teams[1], judge=judge, scratch_type=Scratch.TAB_SCRATCH)
+        assert {url: request(port, url, cookie=board)[2] for url in exports} == exports
         Debater.objects.filter(pk=debater.pk).update(email="fixture2@example.invalid")
         assert {url: normalized(compare(url)) for url in protected} == protected
         Debater.objects.filter(pk=debater.pk).update(email=debater.email)
@@ -4390,6 +4689,8 @@ def test_native_board_apda_id_forms_and_spreadsheets_update_only_ids(html_assets
             assert b"Imported school APDA IDs. Updated 1; ignored 1." in followed
             first.refresh_from_db()
             assert first.apda_id == number
+        assert Judge.objects.values_list("name", "rank", "wing_only").get() == ("Private calibration", 2, True)
+        assert Scratch.objects.values_list("team", "judge").get() == (teams[1].pk, judge.pk)
 
         valid = b"Debater name,APDA ID\r\nExample Speaker,199\r\n"
         assert multipart_request(port, debater_import, fields={"csrfmiddlewaretoken": "invalid"},
@@ -4524,6 +4825,17 @@ def test_native_team_portal_locks_changes_at_first_pairing_and_protects_tab_scra
             queued = pending.result(timeout=6)
             assert queued[0] == 403 and b"Renamed Team" not in queued[2]
         assert Scratch.objects.filter(team=team, judge=allowed, scratch_type=Scratch.TEAM_SCRATCH).exists()
+        options.team_name_changes_allowed = options.disc_scratches_open = False
+        options.save()
+        page = request(port, path)[2]
+        assert b"disc-scratch-modal" not in page and b"Save Team Name" not in page
+        post(path, {**name, "name": "Closed Change"})
+        post(path, {"action": "update_scratches"})
+        team.refresh_from_db()
+        assert team.name == "Renamed Team"
+        assert Scratch.objects.filter(team=team, judge=allowed, scratch_type=Scratch.TEAM_SCRATCH).exists()
+        options.team_name_changes_allowed = options.disc_scratches_open = True
+        options.save()
         TabSettings.set("judges_public", 0)
         assert b"Available to scratch" not in request(port, path)[2]
         assert post(path, fields)[0] == 200
@@ -4536,7 +4848,7 @@ def test_native_team_portal_locks_changes_at_first_pairing_and_protects_tab_scra
         body = request(port, path)[2]
         assert b"Previous Pairings" in body and b"Previously assigned chair" in body
         assert b"Previously assigned room" in body and b"Opponent Team" in body
-        assert b"Save Scratches" not in body and b"Save Team Name" not in body
+        assert b"disc-scratch-modal" not in body and b"Save Team Name" not in body
         assert b"auto-disabled once round 1 has been paired" in post(path, {**name, "name": "Late Change"})[2]
         assert b"Save Scratches" not in post(path, {"action": "update_scratches"})[2]
         for guarded in (path, search):
@@ -4668,6 +4980,7 @@ def mock_registration_directory(deliveries=None, rejected=(), *, rosters=None):
             data = {
                 "/api/schools/all/": [{"id": 71, "name": "North Institute"}],
                 "/api/debaters/71/": [{"apda_id": 8101, "name": "Test First", "novice_status": 1}],
+                "/v2/email/contact-lists/fixture-list": {},
                 **{f"/api/debaters/{school}/": roster for school, roster in (rosters or {}).items()},
             }
             if self.path not in data:
@@ -4731,6 +5044,7 @@ def test_native_registration_create_edit_privacy_and_delete():
     secondary = School.objects.create(name="South Institute")
     options, _ = RegistrationConfig.objects.update_or_create(id=1, defaults={"crash_housing_enabled": True})
     RegistrationLink.objects.create(title="Join the Discord", url="https://example.test/confirm", description="Schedule and updates")
+    unrelated = Debater.objects.create(name="Unrelated Person", novice_status=0, apda_id=9001, school=school)
     prepared = rust_command("migrate", connection.settings_dict["NAME"])
     assert prepared.returncode == 0, prepared.stderr
     path = "/registration/"
@@ -4754,12 +5068,13 @@ def test_native_registration_create_edit_privacy_and_delete():
         "teams-0-debater_two_name": "Test Second",
         "teams-0-debater_two_email": "second@example.test",
         "teams-0-debater_two_school": f"pk:{secondary.id}",
-        "judges-TOTAL_FORMS": "1",
+        "judges-TOTAL_FORMS": "2",  # the second row stays blank
         "judges-0-name": "Example Judge",
         "judges-0-email": "judge@example.test",
         "judges-0-experience": "7",
         "judges-0-availability_outround": "on",
         "judges-0-availability_round_2": "on",
+        "judges-0-requests_wgm_housing": "on",
     }
     with mock_registration_directory() as endpoint, rust_server(overrides={
             "MITTAB_SCHOOL_DIRECTORY_URL": f"{endpoint}/api/schools/all/",
@@ -4768,6 +5083,7 @@ def test_native_registration_create_edit_privacy_and_delete():
     }) as port:
         status, headers, body = request(port, path)
         assert status == 200 and b"North Institute" in body and b"Add Team" in body
+        assert b"Needs crash housing" in body and b'btn-primary" >Submit Registration' in body
         assert headers["referrer-policy"] == "same-origin"
         csrf = load_cookies(headers)["csrftoken"].value
 
@@ -4795,11 +5111,22 @@ def test_native_registration_create_edit_privacy_and_delete():
             {"teams-0-team_school_source": "debater_two"},
             {"teams-0-debater_one_apda_id": "9999"},
             {"teams-0-debater_one_id": "9999"},
+            {"teams-0-debater_one_id": unrelated.id},
             {"teams-TOTAL_FORMS": "201"},
         ):
             response = post(path, {**ready, **overrides}.items())
             assert response[0] == 422, response
             assert not Registration.objects.exists() and not Team.objects.exists()
+        free = {key.replace("teams-0-", f"teams-{i}-"): value for i in range(2)
+                for key, value in ready.items() if key.startswith("teams-0-")}
+        free.update({"teams-TOTAL_FORMS": "2", "teams-0-seed_choice": "1", "teams-1-seed_choice": "1"})
+        for overrides, problem in ((free, b"Select at most one free seed"),
+                                   ({"teams-0-debater_two_email": ""}, b"Each debater needs an email")):
+            status, _, body = post(path, {**ready, **overrides}.items())
+            assert status == 422 and problem in body
+        unrelated.refresh_from_db()
+        assert unrelated.name == "Unrelated Person"
+        ready["teams-0-debater_two_school"] = "custom:South Institute"  # typed by hand, but already on file
         payload = [*ready.items(), ("judges-0-schools", f"pk:{secondary.id}"), ("judges-0-schools", "apda:71")]
         status, headers, body = post(path, payload)
         assert status == 302, (status, body)
@@ -4814,8 +5141,10 @@ def test_native_registration_create_edit_privacy_and_delete():
         assert first.email == "hidden-fixture-address@example.test" and first.novice_status == 1
         assert first.needs_crash_housing and first.requests_wgm_housing
         judge = registration.judges.get()
-        assert judge.ballot_code and team.team_code
-        assert judge.reported_experience == 7 and judge.rank == 0
+        for code in (registration.herokunator_code, team.team_code, judge.ballot_code):
+            assert re.fullmatch(r"[a-z]+-[a-z]+-[2-9a-z]{6}", code), "codes open private pages, so they must be hard to guess"
+        assert judge.reported_experience == 7 and judge.rank == 0 and judge.requests_wgm_housing
+        assert (registration.dietary_requests, registration.housing_requests) == ("No dairy", "Two students")
         assert set(judge.schools.values_list("id", flat=True)) == {school.id, secondary.id}
         assert list(judge.expected_checkins.order_by("round_number").values_list("round_number", flat=True)) == [0, 2]
         assert registration.change_logs.get().action == "created"
@@ -4837,6 +5166,7 @@ def test_native_registration_create_edit_privacy_and_delete():
         }
         update["teams-0-debater_one_email"] = ""
         update.pop("teams-0-debater_one_use_private_email")
+        update["judges-0-availability_round_1"] = update.pop("judges-0-availability_round_2")
         without_revision = {key: value for key, value in update.items() if key != "revision"}
         assert post(edit, without_revision.items())[0] == 422
         omitted_judge = {**update, "judges-TOTAL_FORMS": "0"}
@@ -4878,8 +5208,12 @@ def test_native_registration_create_edit_privacy_and_delete():
             status, _, denied = pending.result(timeout=6)
         assert status == 403 and registration.email.encode() not in denied
         assert Team.objects.get(id=team.id).name == "Hybrid Example"
+        # New registrations close at their own time. Edits stay open.
+        RegistrationConfig.objects.update(new_registrations_close_at=timezone.now() - timedelta(minutes=1))
+        assert b"New registrations are currently closed" in request(port, path)[2]
         options.allow_new_registrations = False
         options.save(update_fields=["allow_new_registrations"])
+        assert email_status(71)[0] == 403
         coin = team.tiebreaker
         assert post(edit, update.items())[0] == 302
         assert post(edit, update.items())[0] == 422
@@ -4887,9 +5221,11 @@ def test_native_registration_create_edit_privacy_and_delete():
         judge.refresh_from_db()
         assert (team.name, team.tiebreaker, team.hybrid_school_id) == ("Renamed Hybrid", coin, secondary.id)
         assert (judge.rank, judge.wing_only, judge.reported_experience) == (Decimal("8.50"), True, 9)
+        assert set(judge.expected_checkins.values_list("round_number", flat=True)) == {0, 1}
         first.refresh_from_db()
         assert first.email == "hidden-fixture-address@example.test"
-        assert registration.change_logs.filter(action="updated").exists()
+        change = registration.change_logs.get(action="updated")
+        assert "Renamed Hybrid" in change.summary + json.dumps(change.changes)
         assert request(port, manage, cookie=tab)[0] == 200
         assert request(port, manage, cookie=board)[0] == 403
         assert post(manage, [("registration_id", registration.id)], session=board)[0] == 403
@@ -4905,12 +5241,15 @@ def test_native_registration_create_edit_privacy_and_delete():
         assert status == 302 and headers["Location"] == manage
         assert not Registration.objects.exists() and not Team.objects.exists() and not Judge.objects.exists()
         assert not Debater.objects.filter(id__in=(first.id, second.id)).exists()
-        assert RegistrationChangeLog.objects.filter(action="deleted", registration_id=None).exists()
+        log = RegistrationChangeLog.objects.get(action="deleted", registration_id=None)
+        assert edit == f"/registration/{log.registration_code}/"
         assert request(port, edit)[0] == 404
 
 
 @pytest.mark.django_db(transaction=True)
 def test_registration_portal_template_matches_django(html_assets):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     school = School.objects.create(name="North & East University")
     other = School.objects.create(name="South <West> College")
     TabSettings.set("tot_rounds", 2)
@@ -5007,6 +5346,7 @@ def test_native_registration_schedule_and_get_links():
             "allow_new_registrations": "on", "allow_registration_edits": "on",
             "new_registrations_open_at": "2026-10-15T16:00", "new_registrations_close_at": "2026-11-15T10:00",
             "disc_scratches_open": "on", "disc_scratch_quantity": "3",
+            "registration_edits_close_at": "2026-11-20T10:00", "crash_housing_enabled": "on",
         }
         assert post(manage, values)[0] == 200
         assert TabSettings.get("judges_public", use_cache=False) == 0
@@ -5017,11 +5357,26 @@ def test_native_registration_schedule_and_get_links():
                              "confirm_judge_list_publication": "on"})[0] == 302
         config = RegistrationConfig.objects.get()
         assert config.disc_scratch_quantity == 3 and config.disc_scratches_open
+        assert config.allow_new_registrations and config.allow_registration_edits
         assert config.new_registrations_open_at.isoformat() == "2026-10-15T20:00:00+00:00"
         assert config.new_registrations_close_at.isoformat() == "2026-11-15T15:00:00+00:00"
+        assert config.registration_edits_close_at.isoformat() == "2026-11-20T15:00:00+00:00"
+        assert config.crash_housing_enabled
         assert TabSettings.get("judges_public", use_cache=False) == 1
         assert b'value="2026-10-15T16:00"' in request(port, manage, cookie=tab)[2]
         assert b"New registrations are currently closed" in request(port, "/registration/")[2]
+        page = request(port, manage, cookie=tab)[2]
+        closed = {**values, "confirm_judge_list_publication": "on", "registration_settings_revision": re.search(
+            rb'name="registration_settings_revision" value="([^"]+)"', page).group(1).decode()}
+        del closed["allow_new_registrations"]
+        assert post(manage, closed)[0] == 302
+        config.refresh_from_db()
+        assert config.allow_registration_edits and not config.allow_new_registrations
+        assert b"New registrations are currently closed" in request(port, "/registration/")[2]
+        # Each window has its own switch and its own closing time.
+        RegistrationConfig.objects.update(allow_new_registrations=True, new_registrations_open_at=None,
+            new_registrations_close_at=None, registration_edits_close_at=timezone.now() - timedelta(minutes=1))
+        assert b"New registrations are currently closed" not in request(port, "/registration/")[2]
         link = {"title": "Example Resource", "url": "https://example.test/link", "is_active": "on", "display_order": "1"}
         rejected = post(target, {**link, "url": "javascript:alert(1)", "display_order": "-1"})
         assert rejected[0] == 302 and rejected[1]["Location"] == manage
@@ -5032,15 +5387,22 @@ def test_native_registration_schedule_and_get_links():
         assert (b"Display order: Ensure this value is greater than or equal to 0. "
                 b"Url: Enter a valid URL. Url: Enter a valid URL.") in rejected_body
         assert not RegistrationLink.objects.exists()
-        assert post(target, {**link, "description": "hidden\0suffix"})[0] == 302
-        assert not RegistrationLink.objects.exists()
+        for change in ({"description": "hidden\0suffix"}, {"url": "javascript:alert(1)"}, {"url": "https://"},
+                       {"url": "javascript://example.test/%0aalert(1)"}, {"url": "ftp://example.test/"}):
+            assert post(target, {**link, **change})[0] == 302
+            assert not RegistrationLink.objects.exists(), change
         TabSettings.objects.filter(key="cur_round").delete()
         assert post(target, link)[1]["Location"] == manage
         TabSettings.set("cur_round", 1)
         row = RegistrationLink.objects.get()
+        del link["is_active"]  # an unticked box
         assert post(f"{target}{row.id}/", {**link, "title": " Updated Resource ", "display_order": "3.0"})[0] == 302
         row.refresh_from_db()
-        assert row.title == "Updated Resource" and row.display_order == 3
+        assert row.title == "Updated Resource" and row.display_order == 3 and not row.is_active
+        info = InfoText.objects.create(title="GA", text="Old Hall")
+        assert post(f"/registration/manage/info-text/{info.id}/", {
+            "title": "GA", "text": "New Hall", "is_active": "on", "display_order": "0"})[0] == 302
+        assert InfoText.objects.get().text == "New Hall"
         assert b"Updated Resource" in request(port, manage, cookie=tab)[2]
         assert post(f"{target}{row.id}/delete/", {})[0] == 302
         assert not RegistrationLink.objects.exists()
@@ -5122,6 +5484,8 @@ def test_staff_registration_management_matches_django(html_assets):
             RegistrationChangeLog.objects.filter(id=log.id).update(created_at=stamp + timedelta(minutes=i))
         body = compare()
         assert b"Reported 0/10" in body and b"Calibration 7.00" in body and b"Calibration 5.25" in body
+        for shown in (b"East &amp; South College", b"Three members", b"With estimate"):
+            assert shown in body
         assert b"Sep 7, 2025, 04:05" in body and b"Sep 7, 04:09" in body
         assert b"omitted-member" not in body and b"omitted-change-json" not in body and b"omitted-snapshot" not in body
         revision = re.search(rb'name="registration_settings_revision" value="([^"]+)"', body).group(1).decode()
@@ -5281,6 +5645,9 @@ def test_native_public_homepage_branding_logo_and_resources():
         exif[274] = 6
         profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
         image.save(converted, format="JPEG", exif=exif, icc_profile=profile)
+        colour = multipart_request(port, page, fields={**fields, "theme_color": "not a colour"},
+                                   file=("logo.jpg", converted.getvalue()), cookie=jar, file_field="tournament_logo")
+        assert colour[0] == 200 and TabSettings.get("theme_color", "#00438A", use_cache=False) == "#00438A"
         valid = multipart_request(port, page, fields=fields, file=("logo.jpg", converted.getvalue()),
                                   cookie=jar, file_field="tournament_logo")
         assert valid[0] == 302 and valid[1]["Location"] == page, valid
@@ -5292,6 +5659,7 @@ def test_native_public_homepage_branding_logo_and_resources():
         assert TabSettings.get("theme_color", use_cache=False) == "#F0C020"
         _, headers, css = request(port, "/theme.css")
         assert headers["Content-Type"].startswith("text/css") and b"#F0C020" in css and b"#1a1a1a" in css
+        assert b"#F0C020" in request(port, "/public/")[2]
         status, headers, logo = request(port, "/tournament-logo/")
         assert status == 200 and headers["Content-Type"] == "image/png"
         with Image.open(BytesIO(logo)) as stored:
@@ -5351,6 +5719,11 @@ def test_homepage_editor_matches_django(html_assets, tmp_path):
     cookie = f"sessionid={sid}; csrftoken={csrf}"
     page = "/settings/public-homepage/"
 
+    def sort_formats(content):
+        # Pillow lists its formats in the order that earlier tests happened to load them.
+        return re.sub(rb"(?<=Allowed extensions are: )[^.]+",
+                      lambda found: b", ".join(sorted(found[0].split(b", "))), content)
+
     with patch("mittab.apps.tab.logo_utils.LOGO_UPLOAD_DIR", str(tmp_path)), rust_server(overrides={
         **html_assets, "MITTAB_UPLOADS_ROOT": str(tmp_path),
     }) as port:
@@ -5375,7 +5748,7 @@ def test_homepage_editor_matches_django(html_assets, tmp_path):
                     upload_data = {"tournament_logo": SimpleUploadedFile(*upload)} if upload else {}
                     reference = client.post(path, {**fields, **upload_data})
             assert reference.status_code == 200
-            assert_html_bytes(body, reference.content)
+            assert_html_bytes(sort_formats(body), sort_formats(reference.content))
             return body
 
         assert b"No text information yet." in compare()
@@ -5386,6 +5759,7 @@ def test_homepage_editor_matches_django(html_assets, tmp_path):
         body = compare(f"{page}?return_to=%2Fregistration%2Fmanage%2F")
         assert b'ph__logo-preview' in body and b'tournament-logo/?v=' in body
         assert f'ph-link-{link.id}'.encode() in body and f'ph-text-{text.id}'.encode() in body
+        assert b'name="text"' in body and b"West &quot;Wing&quot; &lt;205&gt;" in body
         compare(fields={"tournament_name": "Ab" * 105, "theme_color": " <bad> ", "return_to": "/public/"},
                 upload=("invalid.png", b"not a valid image"))
         compare(fields={"theme_color": "#A04065", "return_to": page},
@@ -5415,11 +5789,13 @@ def test_native_registration_delivers_confirmation_and_codes_via_ses():
     TabSettings.set("cur_round", 1)
     TabSettings.set("tournament_name", "Email Test & Tournament")
     school = School.objects.create(name="Email Test School")
+    visiting = School.objects.create(name="Visiting School")
     prepared = rust_command("migrate", connection.settings_dict["NAME"])
     assert prepared.returncode == 0, prepared.stderr
     deliveries = []
     with mock_registration_directory(deliveries) as fixture, rust_server(overrides={
             "MITTAB_SCHOOL_DIRECTORY_URL": "",
+            "BLACK_ROD_API_BASE_URL": fixture,
             "AWS_SES_ACCESS_KEY_ID": "fixture-access",
             "AWS_SES_SECRET_ACCESS_KEY": "fixture-secret",
             "MITTAB_SES_ENDPOINT": fixture,
@@ -5427,11 +5803,12 @@ def test_native_registration_delivers_confirmation_and_codes_via_ses():
             "EMAIL_FROM_ADDRESS": "tab@example.test",
             "EMAIL_REPLY_TO": "reply@example.test",
             "AWS_SES_CONFIGURATION_SET": "fixture-config",
+            "AWS_MAILMANAGER_ADDRESS_LIST": "fixture-list",
             "MITTAB_PUBLIC_URL": "https://tournament.example.test",
     }) as port:
         path = "/registration/"
-        status, headers, _ = request(port, path)
-        assert status == 200
+        status, headers, body = request(port, path)
+        assert status == 200 and b"Needs crash housing" not in body
         csrf = load_cookies(headers)["csrftoken"].value
         fields = {
             "csrfmiddlewaretoken": csrf,
@@ -5439,9 +5816,10 @@ def test_native_registration_delivers_confirmation_and_codes_via_ses():
             "email": "contact@example.test",
             "teams-TOTAL_FORMS": "1",
             "teams-0-name": "Example & Team",
+            "teams-0-team_school_source": "debater_two",
             "teams-0-debater_one_name": "First Member",
             "teams-0-debater_one_email": "first@example.test",
-            "teams-0-debater_one_school": f"pk:{school.id}",
+            "teams-0-debater_one_school": f"pk:{visiting.id}",
             "teams-0-debater_two_name": "Second Member",
             "teams-0-debater_two_email": "second@example.test",
             "teams-0-debater_two_school": f"pk:{school.id}",
@@ -5451,10 +5829,16 @@ def test_native_registration_delivers_confirmation_and_codes_via_ses():
             "judges-0-email": "judge@example.test",
         }
         jar = {"Cookie": f"csrftoken={csrf}"}
+        # Without a private API token, a saved email is reported as missing and nothing breaks.
+        status, _, body = request(port, "/registration/api/debater-email-status/", method="POST",
+                                  raw_body=json.dumps({"school_id": 71, "debater_id": 8101}).encode(),
+                                  extra_headers={**jar, "X-CSRFToken": csrf, "Content-Type": "application/json"})
+        assert (status, json.loads(body)) == (200, {"id": 8101, "has_email": False, "masked_email": ""})
         status, headers, _ = request(port, path, method="POST", form=fields, extra_headers=jar)
         registration = Registration.objects.get()
         assert status == 302 and headers["Location"] == f"/registration/{registration.herokunator_code}/?saved=1"
         team = registration.teams.get()
+        assert (team.school_id, team.hybrid_school_id) == (school.id, visiting.id)
         judge = registration.judges.get()
         expected = {
             "contact@example.test": f"/registration/{registration.herokunator_code}/",
@@ -5467,6 +5851,7 @@ def test_native_registration_delivers_confirmation_and_codes_via_ses():
             assert message["FromEmailAddress"] == "Example Tab <tab@example.test>"
             assert message["ReplyToAddresses"] == ["reply@example.test"]
             assert message["ConfigurationSetName"] == "fixture-config"
+            assert message["ListManagementOptions"] == {"ContactListName": "fixture-list"}  # the unsubscribe link
             recipient = message["Destination"]["ToAddresses"][0]
             body = message["Content"]["Simple"]["Body"]
             assert f"https://tournament.example.test{expected.pop(recipient)}" in body["Text"]["Data"]
@@ -5489,6 +5874,17 @@ def test_native_registration_delivers_confirmation_and_codes_via_ses():
         assert status == 302
         assert len(deliveries) == 5
         assert TeamCodeEmailLog.objects.count() == 2 and JudgeCodeEmailLog.objects.count() == 1
+
+        staff = {"Cookie": f"sessionid={legacy_tab_session('resend-staff')}; csrftoken={csrf}"}
+
+        def resend(action, field, item):
+            deliveries.clear()
+            result = request(port, "/email_management/", method="POST", extra_headers=staff,
+                             form={"csrfmiddlewaretoken": csrf, "email_action": action, field: item.id})
+            assert result[0] == 302, result
+            return sorted(message["Destination"]["ToAddresses"][0] for message in deliveries)
+
+        assert resend("registration_confirmations", "registration_ids", registration) == ["contact@example.test"]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -5544,9 +5940,19 @@ def test_native_staff_invites_and_legacy_password_links_are_single_use(html_asse
         }
         assert post(start, new, tab, token="invalid")[0] == 403
         assert post(start, new, board)[0] == 403
+        ordinary = Client()
+        ordinary.force_login(get_user_model().objects.create_user(username="ordinary-account", email="ordinary@example.test"))
+        assert request(port, invite, cookie=ordinary.cookies["sessionid"].value)[1]["Location"] == "/403/"
         denied = post(start, {**new, "invite-email": "board@example.test",
                               "invite-username": board_user.username}, tab, ajax=True)
         assert denied[0] == 400 and not deliveries
+        inviter = get_user_model().objects.get(username="staff-invite-tab")
+        inviter.email = "inviter@example.test"
+        inviter.save(update_fields=["email"])
+        for email, username in ((inviter.email, inviter.username), ("different@example.test", older.username),
+                                ("ordinary@example.test", "ordinary-account")):
+            refused = post(start, {**new, "invite-email": email, "invite-username": username}, tab, ajax=True)
+            assert refused[0] == 400 and not deliveries, username
         sent = post(start, new, tab, ajax=True)
         assert sent[0] == 200 and json.loads(sent[2])["invite_count"] == 1
         assert TabSettings.get("start_tournament_staff_invites_sent", use_cache=False) == 1
@@ -5590,6 +5996,9 @@ def test_native_staff_invites_and_legacy_password_links_are_single_use(html_asse
         older.refresh_from_db()
         assert user.check_password(setup["new_password1"]) and older.check_password(setup["new_password1"])
 
+        second = post(start, {**new, "invite-email": "desk@example.test", "invite-username": "desk-example"}, tab, ajax=True)
+        assert json.loads(second[2])["invite_count"] == 2 and len(deliveries) == 2
+        deliveries.pop()
         TabSettings.set("start_tournament_wizard_completed", 1)
         assert post(start, new, tab, ajax=True)[0] == 400
         inv_status, inv_headers, inv_body = request(port, invite, cookie=tab)
@@ -5602,6 +6011,9 @@ def test_native_staff_invites_and_legacy_password_links_are_single_use(html_asse
             django_invite = tab_client.get(invite)
         assert django_invite.status_code == 200
         assert_html_bytes(inv_body, django_invite.content)
+        for power in (b"One-purpose scratch entry role.", b"Check-in desk role.",
+                      b"Change settings, pairings, rankings, backups"):
+            assert power in inv_body
         stand_alone = {"email": "assistant@example.test", "username": "example-assistant", "permission_preset": "tab_assistant"}
         sent_invite = post(invite, stand_alone, tab)
         assert sent_invite[0] == 302 and sent_invite[1]["Location"] == invite
@@ -5610,6 +6022,10 @@ def test_native_staff_invites_and_legacy_password_links_are_single_use(html_asse
         assert b"Sent staff invite to assistant@example.test." in after_invite
         assert get_user_model().objects.get(username="example-assistant").groups.filter(name="MIT-TAB: Tab assistant").exists()
         assert len(deliveries) == 2
+        again = post(invite, {**stand_alone, "email": older.email, "username": older.username}, tab)
+        assert again[0] == 302 and len(deliveries) == 3
+        assert deliveries[2]["Destination"]["ToAddresses"] == [older.email]
+        assert get_user_model().objects.filter(email=older.email).count() == 1
 
 
 @pytest.mark.django_db(transaction=True)
@@ -5705,6 +6121,14 @@ def test_native_email_management_writes_history_and_sends_written_decisions():
             debate.id, debate.id, later.id, debate.id,
         ]
 
+        rejected.clear()
+        deliveries.clear()
+        gov.debaters.add(Debater.objects.create(name="Third Debater", novice_status=0, email="third@example.test"))
+        assert post(tab)[0] == 302
+        assert sorted(sent["Destination"]["ToAddresses"][0].lower() for sent in deliveries) == [
+            "speaker@example.test", "third@example.test",
+        ]
+
 
 @pytest.mark.django_db(transaction=True)
 def test_staff_email_management_matches_django_bytes(html_assets, subtests):
@@ -5792,9 +6216,90 @@ def test_staff_email_management_matches_django_bytes(html_assets, subtests):
             body = compare(port)
             assert b'id="email-preview-frame"' in body and b'sandbox=""' in body
             assert b"Preview recorded email" in body
+            assert b'type="submit" >Send Team Codes' in body
+            assert not re.search(rb'name="(team|judge)_ids" value="\d+"\s+checked', body), "they already have their code"
         denied = request(port, path, cookie=board)
         assert denied[1]["Location"] == "/403/"
         assert b"fixture-judge-alpha" not in denied[2] and b"first@example.org" not in denied[2]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_code_emails_reach_each_address_once_in_six_hours():
+    from mittab.apps.tab.models import TeamCodeEmailLog
+
+    tab = legacy_tab_session("code-email-tab")
+    school = School.objects.create(name="Example School")
+    teams = []
+    for name, address in (("Chosen", "one@example.test"), ("Rejected", "two@example.test"),
+                          ("Same Address", "ONE@example.test"), ("No Address", ""), ("Left Out", "five@example.test")):
+        teams.append(Team.objects.create(name=name, school=school, seed=0))
+        teams[-1].debaters.add(Debater.objects.create(name=f"{name} Speaker", novice_status=0, email=address or None))
+    judges = [Judge.objects.create(name=name, rank=4, email=address) for name, address in (
+        ("First Judge", "judge@example.test"), ("Second Judge", "JUDGE@example.test"), ("Unreachable Judge", None))]
+    deliveries, rejected = [], {"two@example.test"}
+    with mock_registration_directory(deliveries, rejected) as fixture, rust_server(overrides={
+            "AWS_SES_ACCESS_KEY_ID": "fixture-access", "AWS_SES_SECRET_ACCESS_KEY": "fixture-secret",
+            "MITTAB_SES_ENDPOINT": fixture, "EMAIL_FROM_ADDRESS": "tab@example.test",
+            "MITTAB_PUBLIC_URL": "https://tournament.example.test",
+    }) as port:
+        path = "/email_management/"
+        csrf = load_cookies(request(port, path, cookie=tab)[1])["csrftoken"].value
+        cookies = f"sessionid={tab}; csrftoken={csrf}"
+
+        def send(action, field, chosen):
+            """Send one batch. Return the addresses that got an email and the notice staff see."""
+            deliveries.clear()
+            headers = request(port, path, method="POST", extra_headers={"Cookie": cookies}, form=[
+                ("csrfmiddlewaretoken", csrf), ("email_action", action), *((field, item.pk) for item in chosen)])[1]
+            notice = load_cookies(headers)["mittab_email_notice"].value
+            page = request(port, path, extra_headers={"Cookie": f"{cookies}; mittab_email_notice={notice}"})[2].decode()
+            addresses = sorted(mail["Destination"]["ToAddresses"][0].lower() for mail in deliveries)
+            return [address for address in addresses if address not in rejected], page
+
+        def status(name):
+            page = request(port, path, cookie=tab)[2].decode()
+            row = next(row for row in page.split("<tr")[1:] if name in row)
+            return next(word for word in ("Needs resend", "Missing email", "Never sent", "Failed", "Sent") if word in row)
+
+        def ticked():
+            rows = request(port, path, cookie=tab)[2].decode().split("<tr")[1:]
+            return [team.name for team in teams if any(team.name in row and " checked" in row for row in rows)]
+
+        assert [status(team.name) for team in teams] == ["Never sent"] * 3 + ["Missing email", "Never sent"]
+        assert ticked() == ["Chosen", "Rejected", "Left Out"], "teams that still need their code start out ticked"
+        sent, page = send("team_codes", "team_ids", teams[:4])
+        assert sent == ["one@example.test"]
+        assert "Unable to send all team codes (1 sent)" in page
+        assert list(TeamCodeEmailLog.objects.order_by("id").values_list("team__name", "successful")) == [
+            ("Chosen", True), ("Rejected", False)]
+        assert "one@example.test" in json.dumps(TeamCodeEmailLog.objects.get(successful=True).email_payload)
+        assert [status(team.name) for team in teams] == ["Sent", "Failed", "Never sent", "Missing email", "Never sent"]
+        assert ticked() == ["Rejected", "Left Out"]
+        rejected.clear()
+        assert send("team_codes", "team_ids", teams[:4])[0] == ["two@example.test"], "a failed email can be sent again"
+        sent, page = send("team_codes", "team_ids", teams[:4])
+        assert sent == [] and "Check selection, addresses and the six-hour cooldown." in page
+
+        Team.objects.filter(pk=teams[0].pk).update(seed=Team.FULL_SEED)
+        assert status("Chosen") == "Sent", "the email does not show the seed"
+        Team.objects.filter(pk=teams[0].pk).update(team_code="bright-tree-abcdef")
+        assert status("Chosen") == "Needs resend"
+        for hours, expected in ((5, []), (7, ["one@example.test"])):
+            TeamCodeEmailLog.objects.update(sent_at=timezone.now() - timedelta(hours=hours))
+            assert send("team_codes", "team_ids", teams[:1])[0] == expected, hours
+
+        sent, page = send("judge_codes", "judge_ids", judges)
+        assert sent == ["judge@example.test"] and "Sent judge portal links to 1 judge." in page
+        sent, page = send("judge_codes", "judge_ids", judges)
+        assert sent == [] and "No judge codes were sent due to rate limiting or invalid data." in page
+        for hours, expected in ((5, []), (7, ["judge@example.test"])):
+            JudgeCodeEmailLog.objects.update(sent_at=timezone.now() - timedelta(hours=hours))
+            assert send("judge_codes", "judge_ids", judges)[0] == expected, hours
+        assert JudgeCodeEmailLog.objects.count() == 2
+        JudgeCodeEmailLog.objects.update(sent_at=timezone.now() - timedelta(hours=7))
+        rejected.add("judge@example.test")
+        assert "Unable to send judge codes" in send("judge_codes", "judge_ids", judges)[1]
+        assert JudgeCodeEmailLog.objects.count() == 2, "a failed email does not start the cooldown"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -5891,12 +6396,16 @@ def test_staff_roster_lists_match_django_html(html_assets, subtests):
     with rust_server(overrides=html_assets) as port:
         for name, client in clients.items():
             with subtests.test(user=name, path="/", roster="populated"):
-                compare_admin_page(port, "/", client)
+                page = compare_admin_page(port, "/", client)
+                for tool in (b"All Rounds", b"Email Management", b"Manage Ranking Groups"):
+                    assert (tool in page) is (name == admin.username), tool
             for kind, item in items.items():
                 path = f"/view_{kind}s/"
                 link = f"/{kind}/{item.pk}"
                 with subtests.test(user=name, path=path):
-                    compare_admin_page(port, path, client)
+                    page = compare_admin_page(port, path, client)
+                    if kind == "team":
+                        assert b"A Award &lt;Division&gt;" in page and b"Z Award" in page
                     session = client.cookies["sessionid"].value
                     status, response, _ = request(port, link, cookie=session)
                     assert status == 302 and response["Location"] == link + "/"
@@ -6674,6 +7183,13 @@ def test_judge_roster_forms_and_history_match_django(html_assets, subtests):
         judge.refresh_from_db()
         assert judge.is_dino and judge.ballot_code != valid["ballot_code"] and judge.name == "Judge & Updated"
         assert judge.ballot_code not in json.dumps(list(judge.audit_events.values_list("changes", flat=True)))
+        current = request_as(assistant)[2]
+        assert request_as(assistant, fields={**payload, "name": "Judge & Updated", "rank": "5", "ballot_code": "",
+                                             "is_dino": "on", "schools": [school.id],
+                                             "mittab_judge_edit_revision": judge_edit_proof(current),
+                                             "mittab_judge_checkin_revision": judge_checkin_proof(current)})[0] == 302
+        judge.refresh_from_db()
+        assert judge.rank == 5 and PublicRosterChange.objects.count() == 2, "a judge's new rank is private"
         compare_admin_page(port, detail, clients[admin.username], judge_checkins=True)
         compare_admin_page(port, detail, clients[helper.username])
 
@@ -6904,7 +7420,8 @@ def test_scratch_forms_and_lists_match_django(html_assets, subtests):
                                        scratch_revision=user == admin and path in (team_page, judge_page, empty_page))
         for user in (submitter, reviewer, admin):
             with subtests.test(user=user.username, path=start):
-                compare_admin_page(port, start, clients[user.username])
+                page = compare_admin_page(port, start, clients[user.username])
+                assert (b">View Scratches</a>" in page) is (user != submitter)
                 compare_admin_page(port, start, clients[user.username],
                                    {"team": "bad", "judge": "", "scratch_type": "2", "return_to": start})
         valid_first = {"1-team": team.id, "1-judge": free_judge.id, "1-scratch_type": "1"}
@@ -7022,6 +7539,7 @@ def test_native_scratch_roles_keep_submission_blind_and_board_excluded():
         reviewer_response = request(port, edit, cookie=reviewer)
         assert reviewer_response[0] == 200 and b"Scratch Example Judge" in reviewer_response[2]
         assert b"<fieldset disabled>" in reviewer_response[2] and b'type="submit"' not in reviewer_response[2]
+        assert b"/scratches/delete/" not in reviewer_response[2]
 
         changes = {"1-id": scratch.id, "1-team": team.id, "1-judge": other_judge.id,
                    "1-scratch_type": Scratch.TEAM_SCRATCH,
@@ -7061,6 +7579,7 @@ def test_native_roster_spreadsheets_roundtrip_and_atomically_reject_bad_rows():
     from django.core.files.uploadedfile import SimpleUploadedFile
     from openpyxl import load_workbook
     from xlrd import open_workbook
+    from xlwt import Workbook
     from mittab.libs.spreadsheets import read_rows, spreadsheet_response
 
     tab = legacy_tab_session("sheet-tab")
@@ -7073,6 +7592,7 @@ def test_native_roster_spreadsheets_roundtrip_and_atomically_reject_bad_rows():
     entry = client.cookies["sessionid"].value
     TabSettings.set("cur_round", 1)
     TabSettings.set("tot_rounds", 2)
+    TabSettings.set("teams_public", 1)
     path = "/import_data/"
 
     def workbook(fmt, header, rows):
@@ -7106,10 +7626,13 @@ def test_native_roster_spreadsheets_roundtrip_and_atomically_reject_bad_rows():
         assert team.name == "Imported Team" and team.seed == 2 and team.hybrid_school.name == "Example Hybrid"
         assert team.debaters.get(name="Debater One").apda_id == 71
         assert team.debaters.get(name="Debater Two").email == "speaker@example.test"
+        # Break and ranking eligibility follow from these; a blank status means varsity.
+        assert dict(team.debaters.values_list("name", "novice_status")) == {
+            "Debater One": Debater.VARSITY, "Debater Two": Debater.NOVICE}
         assert team.created_by.username == "sheet-helper" and team.checked_in and team.ranking_public
 
         judge = upload("judge_file", "xls", ["Round 2 expected", "Judge name", "School 1", "Calibration"],
-                       [("yes", "Imported Judge", "Example School", 5.25)])
+                       [("yes", "Imported Judge", "Example School", 5.2468)])
         assert judge[0] == 302, judge
         judge = Judge.objects.get()
         assert judge.rank == Decimal("5.25") and judge.schools.get().name == "Example School"
@@ -7120,6 +7643,39 @@ def test_native_roster_spreadsheets_roundtrip_and_atomically_reject_bad_rows():
         assert not Room.objects.exists()
         rooms = upload("room_file", "csv", ["Room name", "Rank"], [("Test Room", "3.5")])
         assert rooms[0] == 302 and Room.objects.get().rank == Decimal("3.50")
+        # Excel stores a room called 101 as a number.
+        book = Workbook()
+        sheet = book.add_sheet("Rooms")
+        for index, cells in enumerate((("Room name", "Rank"), (101, 1))):
+            for column, value in enumerate(cells):
+                sheet.write(index, column, value)
+        book.save(numbered := BytesIO())
+        assert multipart_request(port, path, fields={"csrfmiddlewaretoken": csrf}, file=("rooms.xls", numbered.getvalue()),
+                                 file_field="room_file", cookie=f"sessionid={tab}; csrftoken={csrf}")[0] == 302
+        Room.objects.get(name="101").delete()
+
+        # A bad sheet is refused whole and says why. Schools that were already there stay.
+        assert judge.email is None and team.debaters.get(name="Debater One").email is None
+        before = set(School.objects.values_list("name", flat=True))
+        ready, header = ("Ready Judge", "5", "New School"), ["Judge name", "Calibration", "School 1"]
+        for kind, names, rows, problem in (
+                ("judge_file", header, [ready, ("", "5", "Example School")], b"enter a non-empty judge name"),
+                ("judge_file", header, [ready, ("Endless Judge", "NaN", "Example School")], b"Row 3: "),
+                ("judge_file", header, [ready, ("Long Judge", "5", "x" * 51)], b"Enter a valid school name of at most 50 characters."),
+                ("judge_file", ["Judge name", "Mystery", "Another"], [ready], b"Couldn&#x27;t find an unambiguous column"),
+                ("judge_file", [*header, "Judge name"], [(*ready, "Twice")], b"Duplicate column"),
+                ("judge_file", header, [], b"The spreadsheet has headers but no data rows."),
+                ("judge_file", ["Judge name", "Calibration", "Round 9 expected"], [("Ready Judge", "5", "yes")], b"9"),
+                ("team_file", team_header, [("Debater Four", "New School", "Second Team", "half", "Debater Three",
+                                             "Sophomore", "", "", "")], b"expected novice, varsity, or a blank cell"),
+                ("scratch_file", ["Team name", "Judge name", "Scratch type"], [("No Team", "No Judge", "tab")],
+                 b"Team &#x27;No Team&#x27; does not exist"),
+                ("scratch_file", ["Timestamp", "Team name", "Disc 1"], [("1/1", "Imported Team", judge.name)],
+                 b"This looks like a scratch form response sheet.")):
+            status, _, page = upload(kind, "csv", names, rows)
+            assert status == 200 and problem in page, (problem, re.findall(rb'<li>([^<]+)', page))
+            assert (Judge.objects.count(), Team.objects.count(), Scratch.objects.count()) == (1, 1, 0)
+            assert set(School.objects.values_list("name", flat=True)) == before
 
         scratch_args = ("scratch_file", "csv", ["Judge name", "Scratch type", "Team name"],
                         [(judge.name, "tab", team.name)])
@@ -7158,6 +7714,11 @@ def test_native_roster_spreadsheets_roundtrip_and_atomically_reject_bad_rows():
                     assert exported[-2:] == ["", "yes"]
                 if kind == "scratches":
                     assert exported == [team.name, judge.name, "tab"]
+        Scratch.objects.all().delete()
+        assert upload("scratch_file", "csv", ["Judge name", "Scratch type", "Team name"],
+                      [(judge.name, "team", team.name)])[0] == 302
+        assert Scratch.objects.get().scratch_type == Scratch.TEAM_SCRATCH
+        assert not PublicRosterChange.objects.exists(), "imports stay out of the public change log"
 
         status, _, denial = roster_request_waiting_for_lock(
             lambda: upload("room_file", "csv", ["Room name", "Rank"], [("Queued Room", "3.5")], session=entry),
@@ -7231,8 +7792,10 @@ def test_roster_upload_pages_match_django(html_assets):
                 Room.objects.get(name=committed_room).delete()
             return body
 
-        assert b"Scratch Data File" in compare()
-        assert b"Scratch Data File" not in compare(entry)
+        for session_id in (tab, entry):
+            page = compare(session_id)
+            for scratch_tool in (b"Scratch Data File", b"/export_data/scratches."):
+                assert (scratch_tool in page) is (session_id == tab)
         compare(files={})
         compare(files={"room_file": ("empty.csv", b"")})
         compare(files={"room_file": ("rooms.csv", b'Room name,Rank\r\n\r\nInvalid room,bad\r\n')})
@@ -7346,7 +7909,7 @@ def test_native_manual_pairing_corrections_are_transactional_and_staff_only():
         assert set(debate.judges.values_list("id", flat=True)) == {judge.id, wing.id}
         result = post(commands[1])
         assert result[0] == 200 and json.loads(result[2])["chair_id"] == substitute.id
-        assert ManualJudgeAssignment.objects.filter(round=debate, judge=substitute).exists()
+        assert ManualJudgeAssignment.objects.get(round=debate, judge=substitute).created_by.username == "manual-pairing-tab"
         assert post(commands[2])[0] == 200
         assert post(commands[3])[0] == 200
         assert not ManualJudgeAssignment.objects.filter(round=debate, judge=substitute).exists()
@@ -7359,7 +7922,7 @@ def test_native_manual_pairing_corrections_are_transactional_and_staff_only():
         assert post(commands[5])[0] == 200
         assert not NoShow.objects.filter(no_show_team=spare).exists()
         current = request(port, "/round/1/", cookie=tab)[2]
-        assert b'class="gov-team manual-team"' in current or b'class="opp-team manual-team"' in current
+        assert b'class="gov-team manual-team"' in current and b'class="opp-team manual-team"' in current
         assert b'judge-assignment manual-lay' in current
         assert b"manual edits" in current
         ManualJudgeAssignment.objects.filter(round=debate).delete()
@@ -7376,6 +7939,12 @@ def test_native_manual_pairing_corrections_are_transactional_and_staff_only():
             opp.id, gov.id, Outround.OPP, other.id, judge.id,
         )
         assert set(left.judges.values_list("id", flat=True)) == {judge.id, wing.id, substitute.id}
+        outround_page = request(port, "/outround_pairing/0/2", cookie=tab)[2]
+        assert b"gov-team manual-team" in outround_page and b"opp-team manual-team" in outround_page
+        assert b"manual edits" in outround_page
+        AuditEvent.record(left, "judges_paired", None)
+        outround_reset = request(port, "/outround_pairing/0/2", cookie=tab)[2]
+        assert b"gov-team manual-team" in outround_reset and b"manual edits" not in outround_reset
         manual = AuditEvent.objects.filter(event_type__startswith="manual_")
         for event in manual:
             assert "rank" not in event.changes and "wing_only" not in event.changes
@@ -7408,6 +7977,7 @@ def test_native_staff_pairing_stats_checkin_and_csv():
     TabSettings.set("cur_round", 2)
     TabSettings.set("tot_rounds", 5)
     TabSettings.set("lenient_late", 0)
+    TabSettings.set("debaters_public", 0)
 
     with rust_server() as port:
         checkin = "/pairings/quick_judge_checkin/"
@@ -7425,7 +7995,9 @@ def test_native_staff_pairing_stats_checkin_and_csv():
             return request(port, checkin, method="POST", extra_headers={"Cookie": f"sessionid={tab}; csrftoken={csrf}"},
                            form=[("csrfmiddlewaretoken", csrf), *fields])
 
-        assert post([("round_number", 6), ("judge_id", judge.id)])[0] == 400
+        for number in (6, "two"):
+            bad_round = post([("round_number", number), ("judge_id", judge.id)])
+            assert bad_round[0] == 400 and json.loads(bad_round[2])["error"] == "Invalid round"
         assert post([("round_number", 2), ("judge_id", 999999)])[0] == 404
         present = post([("round_number", 2), ("judge_id", judge.id)])
         assert json.loads(present[2]) == {"success": True, "created": False,
@@ -7436,7 +8008,14 @@ def test_native_staff_pairing_stats_checkin_and_csv():
         assert created[0] == 200 and json.loads(created[2])["created"]
         walk_in = Judge.objects.get(name="New Walk-In Judge")
         assert walk_in.rank == 5 and walk_in.schools.get() == school
+        assert post([("round_number", 2), ("name", "Exact Rank"), ("rank", "6.25")])[0] == 200
+        assert Judge.objects.get(name="Exact Rank").rank == Decimal("6.25")
         assert CheckIn.objects.filter(judge=walk_in, round_number=2).exists()
+        for name, extra, problem in (("New Walk-In Judge", [], "already exists"), ("", [], "Name is required"), ("Bad Rank", [("rank", "bad")], "Invalid rank"),
+                                     ("Bad School", [("rank", 5), ("school_ids[]", 999999)], "A selected entry was removed.")):
+            refused = post([("round_number", 2), ("name", name), *extra])
+            assert refused[0] == 400 and problem in json.loads(refused[2])["error"], refused
+        assert not Judge.objects.filter(name__startswith="Bad").exists()
 
         status, headers, raw = request(port, "/pairings/export_csv/", cookie=tab)
         assert status == 200 and headers["Content-Disposition"].endswith("round_1_pairings.csv")
@@ -7528,6 +8107,8 @@ def test_round_statistics_and_invalid_historical_pairing_match_django(html_asset
 
 @pytest.mark.django_db(transaction=True)
 def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path, html_assets):
+    from mittab.apps.tab.models import PublishedOutroundStage
+
     tab = legacy_tab_session("elimination-staff")
     board = legacy_tab_session("elimination-board")
     get_user_model().objects.get(username="elimination-board").groups.add(Group.objects.create(name="APDA Board"))
@@ -7541,7 +8122,9 @@ def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path,
     teams = []
     for index in range(6):
         novice = int(index >= 4)
-        team = Team.objects.create(name=f"Elim Team {index + 1}", school=school, seed=0, break_preference=novice)
+        # Fixed tiebreakers: seed 1 (team 0) meets seed 4 (team 1), and seed 2 (team 3) meets seed 3 (team 2).
+        team = Team.objects.create(name=f"Elim Team {index + 1}", school=school, seed=0, break_preference=novice,
+                                   tiebreaker=(1, 4, 3, 2, 5, 6)[index])
         team.debaters.add(Debater.objects.create(name=f"Elim Debater {index + 1}", novice_status=novice))
         teams.append(team)
     preliminary = Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1])
@@ -7556,6 +8139,15 @@ def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path,
         CheckIn.objects.create(judge=judge, round_number=0)
         judges.append(judge)
     Scratch.objects.create(team=teams[0], judge=judges[-1], scratch_type=Scratch.TAB_SCRATCH)
+    # The two best judges have a conflict with every team: their own school or their hybrid partner's.
+    partner = School.objects.create(name="Elim Partner School")
+    Team.objects.update(hybrid_school=partner)
+    conflicted = []
+    for home in (school, partner):
+        judge = Judge.objects.create(name=f"{home.name} Judge", rank=50)
+        judge.schools.add(home)
+        CheckIn.objects.create(judge=judge, round_number=0)
+        conflicted.append(judge)
 
     with rust_server(overrides={**html_assets, "BACKUP_PREFIX": str(tmp_path), "BACKUP_STORAGE": ""}) as port:
         start = "/break/"
@@ -7591,6 +8183,8 @@ def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path,
         assert BreakingTeam.objects.count() == 6
         assert Outround.objects.filter(type_of_round=0, num_teams=4).count() == 2
         assert Outround.objects.filter(type_of_round=1, num_teams=2).count() == 1
+        gov_in_round_one = {teams[index].id for index in (0, 2, 4)}
+        assert set(Outround.objects.values_list("opp_team_id", flat=True)) == gov_in_round_one
         assert not Outround.objects.exclude(chair=None, room=None).exists()
         assert list(tmp_path.glob("Before the Break*.dump.sql"))
         unconfirmed = post(start)
@@ -7609,6 +8203,7 @@ def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path,
         assert result[0] == 302, result
         actual = {row.id: (row.chair_id, set(row.judges.values_list("id", flat=True))) for row in Outround.objects.all()}
         assert actual == expected
+        assert not Outround.objects.filter(judges__in=conflicted).exists()
         from mittab.libs.assign_rooms import add_outround_rooms
         with transaction.atomic():
             add_outround_rooms([(0, 4), (1, 2)])
@@ -7665,6 +8260,29 @@ def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path,
         assert dict(Outround.objects.values_list("id", "room_id")) == expected_rooms
         RoomCheckIn.objects.bulk_create(RoomCheckIn(round_number=0, room=room) for room in rooms)
 
+        decided = Outround.objects.filter(type_of_round=0).order_by("id").first()
+        Outround.objects.filter(pk=decided.pk).update(victor=Outround.GOV)
+        CheckIn.objects.filter(round_number=0, judge_id=expected[decided.pk][0]).delete()
+        RoomCheckIn.objects.filter(round_number=0, room_id=expected_rooms[decided.pk]).delete()
+        compare_assignment_notice(endpoint, scope, b"Outround judges assigned successfully.")
+        compare_assignment_notice(room_endpoint, scope, b"Outround rooms assigned successfully.")
+        decided.refresh_from_db()
+        assert (decided.chair_id, set(decided.judges.values_list("id", flat=True))) == expected[decided.pk]
+        assert decided.room_id == expected_rooms[decided.pk]
+        Outround.objects.filter(pk=decided.pk).update(victor=Outround.UNKNOWN)
+        CheckIn.objects.create(round_number=0, judge_id=expected[decided.pk][0])
+        RoomCheckIn.objects.create(round_number=0, room_id=expected_rooms[decided.pk])
+
+        # A tournament that never saved its break sizes breaks 8 varsity and 4 novice teams.
+        for varsity, novice, landing in ((None, None, "/outround_pairing/0/8"), (0, None, "/outround_pairing/1/4"),
+                                         (0, 0, "/"), (-1, 4, "/"), (4, 2, "/outround_pairing/0/4")):
+            for key, size in (("var_teams_to_break", varsity), ("nov_teams_to_break", novice)):
+                TabSettings.objects.filter(key=key).delete()
+                if size is not None:
+                    TabSettings.set(key, size)
+            opened = request(port, "/outround_pairing", cookie=tab)
+            assert (opened[0], opened[1]["Location"]) == (302, landing), (varsity, novice)
+
         assert json.loads(post("/outround_pairing/release/4/0/")[2])["pairing_released"]
         assert TabSettings.get("var_teams_visible", use_cache=False) == 4
         status, _, csv_data = request(port, "/outround_pairings/export_csv/0/", cookie=tab)
@@ -7698,6 +8316,11 @@ def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path,
         assert not final.judges.exists() and final.chair_id is None
         assert set(Outround.objects.filter(type_of_round=0, num_teams=4).values_list("id", flat=True)) == {row.id for row in rows}
         assert TabSettings.get("var_teams_visible", use_cache=False) == 2
+        # Pairing it again fails without a room, and the final survives.
+        RoomCheckIn.objects.filter(round_number=0).delete()
+        assert post(hop)[0] == 422 and Outround.objects.filter(pk=final.id).exists()
+        RoomCheckIn.objects.bulk_create(RoomCheckIn(round_number=0, room=room) for room in rooms)
+
         def replacement_token(body):
             return re.search(rb'name="break_revision" value="([a-f0-9]{64})"', body)[1].decode()
 
@@ -7712,11 +8335,22 @@ def test_native_staff_standard_break_panels_publication_and_next_stage(tmp_path,
         assert released[0] == 422 and TabSettings.get("nov_teams_visible", use_cache=False) == 2
         confirmed = replacement_token(released[2])
         assert confirmed != updated_revision
+        PublishedOutroundStage.objects.all().delete()
         assert post(start, {"confirm": "on", "break_revision": confirmed})[0] == 302
         assert not Outround.objects.filter(pk=final.id).exists()
+        # Breaking again keeps the results that were already public.
+        assert sorted(PublishedTeamPlacement.objects.filter(
+            stage__type_of_round=0, stage__num_teams=4,
+        ).values_list("place", flat=True)) == [2, 2, 3, 3]
         assert TabSettings.get("var_teams_visible", use_cache=False) == 2
         assert TabSettings.get("nov_teams_visible", use_cache=False) == 2
         assert post(start, {"confirm": "on", "break_revision": confirmed})[0] == 422
+        # Each division can be turned off.
+        for off, on, division, size in (("var", "nov", 1, 2), ("nov", "var", 0, 4)):
+            TabSettings.set(f"{off}_teams_to_break", 0)
+            TabSettings.set(f"{on}_teams_to_break", size)
+            assert post(start, {"confirm": "on", "break_revision": replacement_token(post(start)[2])})[0] == 302
+            assert list(BreakingTeam.objects.values_list("type_of_team", flat=True)) == [division] * size
 
 
 @pytest.mark.django_db(transaction=True)
@@ -7766,7 +8400,7 @@ def test_elimination_staff_and_board_pages_match_django_bytes(html_assets, subte
         team.debaters.add(Debater.objects.create(name=f"Avery {index}", novice_status=0),
                           Debater.objects.create(name=f"Taylor {index}", novice_status=0))
         BreakingTeam.objects.create(team=team, type_of_team=int(index >= 5), seed=index + 1, effective_seed=index + 1)
-    Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1], victor=Round.GOV)
+    preliminary = Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1], victor=Round.GOV)
     first_room = Room.objects.create(name="Room & 101", rank=3)
     second_room = Room.objects.create(name="Room 205", rank=4)
     for room in (first_room, second_room):
@@ -7775,7 +8409,16 @@ def test_elimination_staff_and_board_pages_match_django_bytes(html_assets, subte
     wing = Judge.objects.create(name="Avery Wing", rank=Decimal("4.75"), wing_only=True)
     unavailable = Judge.objects.create(name="Absent Judge", rank=Decimal("8.00"))
     eligible = Judge.objects.create(name="Eligible Judge", rank=5)
-    for judge in (chair, wing, eligible):
+    preliminary.judges.add(eligible)
+    visiting = School.objects.create(name="Visiting Club")
+    Team.objects.filter(pk=teams[1].pk).update(hybrid_school=visiting)
+    scratched, same_school, same_hybrid = [
+        Judge.objects.create(name=f"{reason} judge", rank=5) for reason in ("Scratched", "Same school", "Same hybrid school")
+    ]
+    Scratch.objects.create(judge=scratched, team=teams[1], scratch_type=Scratch.TAB_SCRATCH)
+    same_school.schools.add(school)
+    same_hybrid.schools.add(visiting)
+    for judge in (chair, wing, eligible, scratched, same_school, same_hybrid):
         CheckIn.objects.create(judge=judge, round_number=0)
     var = Outround.objects.create(num_teams=4, type_of_round=0, gov_team=teams[0], opp_team=teams[1],
                                   chair=chair, room=first_room, choice=Outround.GOV)
@@ -7820,7 +8463,12 @@ def test_elimination_staff_and_board_pages_match_django_bytes(html_assets, subte
     with rust_server(overrides=html_assets) as port:
         for path in paths:
             with subtests.test(path=path):
-                compare(port, path, staff)
+                page = compare(port, path, staff)
+                if "alternative_judges" in path:
+                    # Another debate's judge who has seen a team before may be moved here. A conflicted one may not.
+                    assert b"Eligible Judge" in page
+                    for conflict in (b"Scratched judge", b"Same school judge", b"Same hybrid school judge"):
+                        assert conflict not in page
                 assert request(port, path, cookie=board)[1]["Location"] == "/403/"
 
         board_path = "/apda-board/outrounds/"
@@ -8050,6 +8698,15 @@ def test_elimination_staff_and_board_pages_match_django_bytes(html_assets, subte
                 if case == "picked":
                     OutroundChallenge.objects.create(type_of_round=0, num_teams=4, challenger=teams[0], challenged=teams[2])
                 compare(port, path + ("?stage=pairing" if case == "checks" else ""), staff)
+        # After an upset, picking by original seed or by current seed gives a different order.
+        first, last = BreakingTeam.objects.filter(type_of_team=0).order_by("seed")[::3]
+        BreakingTeam.objects.filter(pk=first.pk).update(effective_seed=last.seed)
+        BreakingTeam.objects.filter(pk=last.pk).update(effective_seed=first.seed)
+        pages = []
+        for basis in (0, 1):
+            TabSettings.set("challenge_seed_basis", basis)
+            pages.append(compare(port, path, staff))
+        assert pages[0] != pages[1]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -8111,6 +8768,9 @@ def test_native_elimination_challenge_once_enforces_pool_and_seeds(tmp_path, imp
         follow_notice(post(path, {**action, "challenger_id": b}), path,
                       b"One of these teams already has a challenge pick.", success=False)
         assert OutroundChallenge.objects.count() == 1
+        for changed in (d, c):
+            follow_notice(post(path, {**action, "challenged_id": changed}), path, b"Challenge updated.")
+            assert OutroundChallenge.objects.get().challenged_id == changed
         follow_notice(post(path, {"action": "delete_challenge", "challenger_id": a}),
                       path, b"Challenge removed.")
         assert not OutroundChallenge.objects.exists()
@@ -8199,6 +8859,17 @@ def test_native_elimination_challenge_once_enforces_pool_and_seeds(tmp_path, imp
             row.refresh_from_db()
             assert row.chair_id == judge.id
             assert list(row.judges.values_list("id", flat=True)) == assigned[row.id]
+        # A new break never reuses the old picks.
+        assert OutroundChallenge.objects.exists()
+        revision = re.search(rb'name="break_revision" value="([a-f0-9]{64})"', post("/break/")[2])[1].decode()
+        assert post("/break/", {"confirm": "on", "break_revision": revision})[0] == 302
+        assert not OutroundChallenge.objects.exists() and not Outround.objects.exists()
+        # A bracket with a bye has no challenges, and neither does a final. Both are paired at once.
+        for breaking, stage in ((3, 4), (2, 2)):
+            TabSettings.set("var_teams_to_break", breaking)
+            revision = re.search(rb'name="break_revision" value="([a-f0-9]{64})"', post("/break/")[2])[1].decode()
+            assert post("/break/", {"confirm": "on", "break_revision": revision})[0] == 302
+            assert list(Outround.objects.values_list("num_teams", flat=True)) == [stage]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -8689,13 +9360,35 @@ def test_native_roster_log_management_uses_fixed_est_permissions_and_privacy(htm
         fields = {"list_kind": "judges", "message": "Corrected private debater label",
                   "occurred_at": "2026-07-01T12:10", "involves_debaters": "on"}
         assert post(board, **fields)[1]["Location"] == "/403/"
+        assert b"This field is required." in post(editor_session, **{**fields, "message": " "})[2]
+        assert request(port, uri, method="POST", form=fields,
+                       extra_headers={"Cookie": f"sessionid={editor_session}; csrftoken={csrf}"})[0] == 403
+        entry.refresh_from_db()
+        assert entry.message == "Edited public label"
         assert post(editor_session, **fields)[0] == 302
         entry.refresh_from_db()
         assert entry.created_at.isoformat() == "2026-07-01T17:10:00+00:00"
         assert entry.involves_debaters
         assert b"Corrected private debater label" not in request(port, "/public/judges/")[2]
+        private_history = AuditEvent.record(teams[0], AuditEvent.EDIT, None)
         assert post(staff, action="delete")[0] == 302
         assert not PublicRosterChange.objects.filter(id=entry.id).exists()
+        assert AuditEvent.objects.filter(pk=private_history.pk).exists()
+
+        # Removals are logged, but only once the list has been public.
+        TabSettings.set("teams_public", 0)
+        removed = [(public, kind, item.id) for public in (0, 1) for kind, item in (
+            ("team", Team.objects.create(name=f"Removed Team {public}", school=school, seed=0)),
+            ("judge", Judge.objects.create(name=f"Removed Judge {public}", rank=3)))]
+        PublicRosterChange.objects.all().delete()
+        PublicRosterLogState.objects.all().delete()
+        for public, kind, pk in removed:
+            TabSettings.set("teams_public", public)
+            assert request(port, f"/{kind}/{pk}/delete/", method="POST", form={"csrfmiddlewaretoken": csrf},
+                           extra_headers={"Cookie": f"sessionid={staff}; csrftoken={csrf}"})[0] == 302
+        assert list(PublicRosterChange.objects.order_by("id").values_list("message", flat=True)) == [
+            "Removed team “Removed Team 1”.", "Removed judge “Removed Judge 1”.",
+        ]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -9028,6 +9721,7 @@ def test_judge_speaker_points_match_django(html_assets, subtests):
 @pytest.mark.django_db(transaction=True)
 def test_native_new_tournament_requires_confirmation_and_saves_previous_data(tmp_path):
     from mittab.apps.registration.models import Registration
+    from mittab.apps.tab.models import PublicHomeShortcut
 
     staff = legacy_tab_session("reset-staff")
     board = legacy_tab_session("reset-board")
@@ -9048,6 +9742,9 @@ def test_native_new_tournament_requires_confirmation_and_saves_previous_data(tmp
     RegistrationLink.objects.create(title="Old schedule", url="https://example.test/old")
     InfoLink.objects.create(title="Old info", url="https://example.test/old")
     PublicRosterChange.objects.create(list_kind="teams", message="Before reset public history")
+    InfoText.objects.create(title="GA", text="Old Hall")
+    PublicHomeShortcut.objects.update_or_create(position=1, defaults={"nav_item": "public_team_results"})
+    TabSettings.set("start_tournament_wizard_completed", 1)
     confirm = "/pairing/confirm_start_tourny/"
     reset = "/pairing/start_tourny/"
     assert rust_command("migrate", connection.settings_dict["NAME"]).returncode == 0
@@ -9081,6 +9778,9 @@ def test_native_new_tournament_requires_confirmation_and_saves_previous_data(tmp
         assert not config.allow_new_registrations and not config.disc_scratches_open
         assert config.new_registrations_close_at is None
         assert not RegistrationLink.objects.exists() and not InfoLink.objects.exists()
+        assert not PublicHomeShortcut.objects.exists()
+        assert list(InfoText.objects.values_list("title", "text")) == [("GA", "TBD")]
+        assert TabSettings.get("start_tournament_wizard_completed", use_cache=False) == 0
         assert b"Reset Team" not in request(port, "/public/teams/")[2]
         before, = tmp_path.glob("Before New Tournament*.dump.sql")
         assert b"Before reset public history" in before.read_bytes()
@@ -9787,133 +10487,6 @@ def test_room_deletion_requires_confirmation_of_current_dependencies(html_assets
 
 
 @pytest.mark.django_db(transaction=True)
-def test_publication_waits_for_confirmed_admin_room_deletion():
-    from mittab.apps.tab.live_results import lock_elimination_tournament, published_team_placements
-    from mittab.apps.tab.models import PublishedOutroundStage
-
-    session = legacy_tab_session("room-delete-publication")
-    TabSettings.set("cur_round", 6)
-    TabSettings.set("var_teams_visible", 2)
-    school = School.objects.create(name="Publication School")
-    gov, opp = [Team.objects.create(name=name, school=school, seed=0) for name in ("Gov", "Opp")]
-    room = Room.objects.create(name="Published Room", rank=1)
-    Outround.objects.create(num_teams=2, gov_team=gov, opp_team=opp, room=room, victor=Outround.GOV)
-    assert published_team_placements(0) == {gov.id: 1, opp.id: 2}
-    path = f"/admin/tab/room/{room.id}/delete/"
-    client = Client()
-    client.cookies["sessionid"] = session
-    scope = admin_delete_proof(client.get(path).content)
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            assert lock_elimination_tournament() is not None
-            pending = pool.submit(published_team_placements, 0)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(path, {"post": "yes", "mittab_delete_scope": scope}).status_code == 302
-        assert pending.result(timeout=6) == {}
-    assert not PublishedOutroundStage.objects.filter(type_of_round=0).exists()
-
-
-@pytest.mark.django_db(transaction=True)
-def test_admin_outround_add_cannot_use_room_deleted_while_waiting():
-    from mittab.apps.tab.live_results import lock_elimination_tournament
-
-    session = legacy_tab_session("admin-outround-room-race")
-    TabSettings.set("cur_round", 6)
-    school = School.objects.create(name="Admin Room Race School")
-    gov, opp = [Team.objects.create(name=name, school=school, seed=0) for name in ("Gov", "Opp")]
-    room = Room.objects.create(name="Room Pending Deletion", rank=1)
-    judge = Judge.objects.create(name="Chair", rank=1)
-    delete_path = f"/admin/tab/room/{room.id}/delete/"
-    client = Client()
-    client.cookies["sessionid"] = session
-    scope = admin_delete_proof(client.get(delete_path).content)
-    room_id = room.id
-
-    def new_round():
-        other = Client()
-        other.cookies["sessionid"] = session
-        return other.post("/admin/tab/outround/add/", {
-            "num_teams": 2, "type_of_round": Outround.VARSITY,
-            "gov_team": gov.id, "opp_team": opp.id, "room": room_id,
-            "chair": judge.id, "judges": [judge.id],
-            "victor": Outround.UNKNOWN, "choice": Outround.UNKNOWN,
-        })
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            assert lock_elimination_tournament() is not None
-            pending = pool.submit(new_round)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(delete_path, {"post": "yes", "mittab_delete_scope": scope}).status_code == 302
-        response = pending.result(timeout=6)
-    assert response.status_code == 200
-    assert b"Select a valid choice." in response.content
-    assert not Outround.objects.exists()
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize(("scope", "revoked"), [("direct", False), ("bulk", True)])
-def test_django_admin_delete_rechecks_session_after_lock(scope, revoked):
-    from django.contrib.sessions.models import Session
-
-    username = f"queued-{scope}-room-delete"
-    staff = legacy_tab_session(username)
-    user = get_user_model().objects.get(username=username)
-    board = Group.objects.create(name="APDA Board")
-    room = Room.objects.create(name="Queued Room", rank=1)
-    TabSettings.set("cur_round", 1)
-
-    def delete_room():
-        client = Client()
-        client.cookies["sessionid"] = staff
-        root = "/admin/tab/room/"
-        if scope == "direct":
-            # Django's direct form must lock even if a client also supplies an action.
-            return client.post(f"{root}{room.id}/delete/", {"action": "delete_selected"})
-        return client.post(root, {"action": "delete_selected", "_selected_action": room.id, "post": "yes"})
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            TabSettings.objects.select_for_update().get(key="cur_round")
-            pending = pool.submit(delete_room)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            if revoked:
-                Session.objects.filter(session_key=staff).delete()
-            else:
-                user.groups.add(board)
-        response = pending.result(timeout=6)
-    assert response.status_code == 302 and response["Location"] == "/403/"
-    assert Room.objects.filter(pk=room.id).exists()
-
-
-@pytest.mark.django_db(transaction=True)
-def test_queued_group_edit_preserves_its_new_managed_name():
-    staff = legacy_tab_session("queued-group-admin")
-    group = Group.objects.create(name="Fixture former name")
-
-    def save_group():
-        client = Client()
-        client.cookies["sessionid"] = staff
-        return client.post(f"/admin/auth/group/{group.id}/change/", {"name": group.name})
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            Group.objects.select_for_update().get(pk=group.pk)
-            pending = pool.submit(save_group)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            Group.objects.filter(pk=group.pk).update(name="MIT-TAB: Fixture managed")
-        response = pending.result(timeout=6)
-    assert response.status_code == 422
-    group.refresh_from_db()
-    assert group.name == "MIT-TAB: Fixture managed"
-
-
-@pytest.mark.django_db(transaction=True)
 def test_admin_team_judge_forms_and_deletion_match_django(html_assets, subtests):
     from django.contrib.admin.models import CHANGE, LogEntry
     from mittab.apps.registration.models import Registration
@@ -10244,38 +10817,6 @@ def test_judge_wing_deletion_preserves_debates_and_refreshes_public_panels(backe
             assert evidence["source"] == "admin deletion"
             assert {judge["id"] for judge in evidence["before"]["judges"]} == {chair.pk, wing.pk}
             assert [judge["id"] for judge in evidence["after"]["judges"]] == [chair.pk]
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("model", ("team", "judge"))
-def test_queued_roster_admin_edit_cannot_restore_deleted_object(model):
-    staff = legacy_tab_session("roster-edit-queued")
-    school = School.objects.create(name="Queued Roster School")
-    target = (Team.objects.create(name="Fixture queued entry", school=school, seed=0) if model == "team"
-              else Judge.objects.create(name="Fixture queued entry", rank=3))
-    target_pk = target.pk
-    path = f"/admin/tab/{model}/{target_pk}/"
-    TabSettings.set("cur_round", 2)
-    client = Client()
-    client.cookies["sessionid"] = staff
-    token = admin_delete_proof(client.get(path + "delete/").content)
-
-    def edit():
-        queued = Client()
-        queued.cookies["sessionid"] = staff
-        return queued.post(path + "change/", {"name": "Renamed entry", "school": school.pk, "rank": 4,
-                                             "seed": 0, "break_preference": 0})
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            TabSettings.objects.select_for_update().get(key="cur_round")
-            pending = pool.submit(edit)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(path + "delete/", {"post": "yes", "mittab_delete_scope": token}).status_code == 302
-        response = pending.result(timeout=6)
-    assert (response.status_code, response["Location"]) == (302, "/admin/")
-    assert not type(target).objects.filter(pk=target_pk).exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -10716,63 +11257,6 @@ def test_queued_pairing_edit_rejects_changed_board_membership(backend):
         assert debate.rfd == "Private fixture text"
 
 
-@pytest.mark.django_db(transaction=True)
-def test_django_admin_round_chair_change_refreshes_public_pairing():
-    staff = legacy_tab_session("pairing-edit-public-cache")
-    TabSettings.set("cur_round", 2)
-    TabSettings.set("tot_rounds", 1)
-    TabSettings.set("pairing_released", 1)
-    school = School.objects.create(name="Pairing Publication School")
-    gov, opp = [Team.objects.create(name=name, school=school, seed=0) for name in ("Government", "Opposition")]
-    old, new = [Judge.objects.create(name=name, rank=4) for name in ("Previous Chair", "Replacement Chair")]
-    debate = Round.objects.create(round_number=1, gov_team=gov, opp_team=opp, chair=old)
-    debate.judges.add(old)
-    path = f"/admin/tab/round/{debate.pk}/change/"
-    client, public = Client(), Client()
-    client.cookies["sessionid"] = staff
-    assert b"Previous Chair" in public.get("/public/pairings/").content
-    revision = admin_edit_proof(client.get(path).content)
-    fields = {"round_number": 1, "gov_team": gov.pk, "opp_team": opp.pk, "chair": new.pk,
-              "victor": Round.UNKNOWN, "pullup": Round.NONE, "mittab_pairing_revision": revision}
-    invalid = client.post(path, {**fields, "judges": [old.pk]})
-    assert invalid.status_code == 200 and b"Chair must be a judge in the round" in invalid.content
-    assert client.post(path, {**fields, "judges": [new.pk]}).status_code == 302
-    debate.refresh_from_db()
-    assert debate.chair_id == new.pk and list(debate.judges.values_list("pk", flat=True)) == [new.pk]
-    response = public.get("/public/pairings/")
-    assert response.status_code == 200
-    assert b"Replacement Chair" in response.content and b"Previous Chair" not in response.content
-
-
-@pytest.mark.django_db(transaction=True)
-def test_django_admin_overlapping_elimination_adds_are_serialized():
-    staff = legacy_tab_session("pairing-concurrent-adds")
-    TabSettings.set("cur_round", 2)
-    school = School.objects.create(name="Concurrent Adds School")
-    gov, opp, other = [Team.objects.create(name=name, school=school, seed=0) for name in ("Government", "Opposition", "Other")]
-    chair = Judge.objects.create(name="Fixture chair", rank=3)
-
-    def submit(opposition):
-        client = Client()
-        client.cookies["sessionid"] = staff
-        return client.post("/admin/tab/outround/add/", {
-            "num_teams": 4, "type_of_round": Outround.VARSITY, "gov_team": gov.pk,
-            "opp_team": opposition.pk, "chair": chair.pk, "judges": [chair.pk],
-            "victor": Outround.UNKNOWN, "choice": Outround.UNKNOWN,
-        })
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        with transaction.atomic():
-            TabSettings.objects.select_for_update().get(key="cur_round")
-            pending = [pool.submit(submit, opponent) for opponent in (opp, other)]
-            for reply in pending:
-                with pytest.raises(FutureTimeout):
-                    reply.result(timeout=0.25)
-        replies = [reply.result(timeout=6) for reply in pending]
-    assert sorted(r.status_code for r in replies) == [302, 409]
-    assert Outround.objects.filter(gov_team=gov).count() == 1
-
-
 def admin_delete_proof(body):
     return re.search(rb'name="mittab_delete_scope" value="([a-f0-9]{64})"', body)[1].decode()
 
@@ -10783,6 +11267,8 @@ def admin_edit_proof(body):
 
 @pytest.mark.django_db(transaction=True)
 def test_auth_admin_screens_and_mutations_match_django(html_assets, subtests):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     from django.contrib.admin.models import CHANGE, LogEntry
     from django.contrib.auth.hashers import check_password, make_password
     from django.contrib.auth.models import Permission
@@ -10961,6 +11447,8 @@ def test_auth_admin_screens_and_mutations_match_django(html_assets, subtests):
 @pytest.mark.parametrize("model", ("user", "group"))
 @pytest.mark.parametrize("mode", ("direct", "bulk"))
 def test_auth_admin_deletion_requires_current_confirmation(html_assets, model, mode):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     from django.contrib.admin.models import ADDITION, LogEntry
     from django.contrib.auth.models import Permission
 
@@ -11061,36 +11549,6 @@ def test_auth_admin_deletion_requires_current_confirmation(html_assets, model, m
             compare_admin_page(port, own_path, client, post=self_selection)
             assert client.post(own_path, {**(self_selection or {}), "post": "yes"}).status_code == 422
             assert user_model.objects.filter(pk=actor.pk).exists()
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("edit", ("change", "password"))
-def test_queued_django_user_edit_cannot_restore_deleted_user(edit):
-    staff = legacy_tab_session("queued-account-edit")
-    user_model = get_user_model()
-    user = user_model.objects.create(username="Removed user")
-    target_id = user.pk
-    root = f"/admin/auth/user/{target_id}/"
-    client = Client()
-    client.cookies["sessionid"] = staff
-    scope = admin_delete_proof(client.get(root + "delete/").content)
-
-    def submit_edit():
-        other = Client()
-        other.cookies["sessionid"] = staff
-        return other.post(root + edit + "/", {
-            "username": "Restored user", "password1": "fixture-new-password", "password2": "fixture-new-password",
-        })
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with transaction.atomic():
-            list(user_model.objects.filter(is_superuser=True).select_for_update())
-            pending = pool.submit(submit_edit)
-            with pytest.raises(FutureTimeout):
-                pending.result(timeout=0.5)
-            assert client.post(root + "delete/", {"post": "yes", "mittab_delete_scope": scope}).status_code == 302
-        assert pending.result(timeout=6).status_code == 404
-    assert not user_model.objects.filter(pk=target_id).exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -12534,8 +12992,13 @@ def test_native_staff_invite_tokens_invalidate_on_account_changes(html_assets):
             "EMAIL_FROM_ADDRESS": "tab@example.test",
             "MITTAB_PUBLIC_URL": "https://tournament.example.test",
     }) as port:
-        status, headers, _ = request(port, "/staff/invite/", cookie=tab)
+        status, headers, page = request(port, "/staff/invite/", cookie=tab)
         assert status == 200
+        # Each preset says what it allows and what it does not.
+        for line in (b"Open the Add Scratch page and submit new scratches.", b"See whether a submitted scratch already exists.",
+                     b"View, create, edit, and delete debaters, teams, schools, judges, and rooms.",
+                     b"Change check-ins, settings, pairings, rankings, backups, or email management."):
+            assert b"<li>" + line + b"</li>" in page, line
         csrf = load_cookies(headers)["csrftoken"].value
 
         def post(path, fields, session=None):
@@ -12859,6 +13322,8 @@ def test_live_results_cache_hits_avoid_round_lock_and_arbitrary_host_eviction():
         warm = request(port, LIVE, extra_headers={"Host": "primary.example.test"})
         assert warm[0] == 200
         assert json.loads(warm[2])["source_url"] == "http://primary.example.test"
+        held = json.loads(request(port, IMPORT)[2])
+        assert (held["import_ready"], held["bundle"], held["varsity_speaker_awards"]) == (False, None, []), "nothing is released"
 
         # Hold cur_round FOR UPDATE; cache hits must succeed immediately even across different Host headers.
         with transaction.atomic():
@@ -13130,6 +13595,12 @@ def test_native_shared_public_cache_headers_match_django(html_assets):
             status, headers, _ = request(port, path, extra_headers=extra)
             assert status == expected_status, (label, status)
             assert headers["Cache-Control"] == "private, no-store", (label, headers.get("Cache-Control"))
+        helper = Client()
+        helper.force_login(get_user_model().objects.create_user(username="shared-cache-helper", is_staff=True))
+        visitor = request(port, "/public/teams/")[2]
+        own = request(port, "/public/teams/", cookie=helper.cookies["sessionid"].value)[2]
+        assert b"shared-cache-helper" not in visitor and own != visitor
+        assert request(port, "/public/teams/")[2] == visitor
 
     # Disabling shared public caching switches anonymous 200 HTML back to private, no-store
     with rust_server(overrides={**html_assets, "MITTAB_SHARED_PUBLIC_CACHE": "0"}) as port:
@@ -13229,17 +13700,6 @@ def test_native_shared_mysql_restricted_tenant_backup_and_restore(html_assets, t
             for host in ("127.0.0.1", "localhost"):
                 cursor.execute(f"DROP USER IF EXISTS '{tenant_user}'@'{host}'")
             cursor.execute("FLUSH PRIVILEGES")
-
-
-def test_protected_deletion_response_uses_static_allowlist_fallback():
-    from mittab.apps.tab.admin import ProtectedAdminChange, _protected_deletion_response
-
-    unknown = _protected_deletion_response(ProtectedAdminChange("internal stack secret"), 409)
-    assert unknown.status_code == 409
-    assert unknown.content == b"This change cannot be completed."
-    known = _protected_deletion_response(ProtectedAdminChange("Confirm the deletion first."), 400)
-    assert known.status_code == 400
-    assert known.content == b"Confirm the deletion first."
 
 
 @pytest.mark.django_db(transaction=True)

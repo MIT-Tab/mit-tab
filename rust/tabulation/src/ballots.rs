@@ -364,4 +364,85 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn a_no_show_earns_averages_only_while_lateness_is_forgiven() {
+        let round = Round {
+            id: 1,
+            number: 1,
+            government: 1,
+            opposition: 2,
+            outcome: Outcome::Government,
+        };
+        let points = speaker_points(
+            &[Ballot {
+                round: &round,
+                speaks: 26.0,
+                ranks: 2.0,
+            }],
+            Some(&TeamAttendance {
+                id: 1,
+                byes: &[2],
+                no_shows: &[3, 4],
+            }),
+            ScoringPolicy {
+                current_round: 5,
+                lenient_late_through: 3,
+            },
+            RoundFilter::default(),
+            true,
+        );
+        assert_eq!(
+            points,
+            Some(SpeakerPoints {
+                speaks: vec![26.0, 26.0, 26.0, 0.0],
+                ranks: vec![2.0, 2.0, 2.0, 3.5],
+            })
+        );
+    }
+
+    #[test]
+    fn a_forfeit_earns_the_winner_averages_and_the_loser_a_penalty() {
+        let round = |id, outcome| Round {
+            id,
+            number: id as i32,
+            government: 1,
+            opposition: 2,
+            outcome,
+        };
+        let played = round(1, Outcome::Government);
+        let forfeited = round(2, Outcome::GovernmentByForfeit);
+        let ballot = |round, speaks, ranks| Ballot {
+            round,
+            speaks,
+            ranks,
+        };
+        let one_speech_each = [ballot(&played, 26.0, 2.0), ballot(&forfeited, 0.0, 0.0)];
+        let one_speaks_twice = [one_speech_each[0], one_speech_each[0], one_speech_each[1]];
+        for (team, speaks, ranks) in [(1, 26.0, 2.0), (2, 0.0, 3.5)] {
+            for ballots in [&one_speech_each[..], &one_speaks_twice[..]] {
+                let points = speaker_points(
+                    ballots,
+                    Some(&TeamAttendance {
+                        id: team,
+                        byes: &[],
+                        no_shows: &[],
+                    }),
+                    ScoringPolicy {
+                        current_round: 3,
+                        lenient_late_through: 0,
+                    },
+                    RoundFilter::default(),
+                    true,
+                );
+                assert_eq!(
+                    points,
+                    Some(SpeakerPoints {
+                        speaks: vec![26.0, speaks],
+                        ranks: vec![2.0, ranks],
+                    })
+                );
+            }
+        }
+    }
 }

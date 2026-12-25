@@ -440,3 +440,26 @@ fn same_origin(headers: &HeaderMap, secure: bool) -> bool {
             && (origin.is_none() || (uri.path() == "/" && uri.query().is_none()))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::local_next;
+
+    #[test]
+    fn sign_in_only_returns_to_a_page_on_this_site() {
+        assert_eq!(local_next("/pairings/?round=2"), "/pairings/?round=2");
+        // Browsers drop tabs and newlines and read a backslash as a slash.
+        for elsewhere in [
+            "",
+            "https://elsewhere.example/",
+            "//elsewhere.example/",
+            "/%2felsewhere.example/",
+            "/%2Felsewhere.example/",
+            "/\\elsewhere.example/",
+            "/\t/elsewhere.example/",
+            "/\n/elsewhere.example/",
+        ] {
+            assert_eq!(local_next(elsewhere), "", "{elsewhere:?}");
+        }
+    }
+}

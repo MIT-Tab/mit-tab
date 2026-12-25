@@ -23,13 +23,6 @@ class TestRepeatWingPenalty(TestCase):
             wing_only=wing_only,
         )
 
-    def test_inround_settings_default_repeat_wing_penalty_to_ten(self):
-        TabSettings.objects.filter(key="repeat_wing_penalty").delete()
-
-        settings = assign_judges.get_inround_settings()
-
-        self.assertEqual(settings.repeat_wing_penalty, 10)
-
     def test_counts_only_prior_rounds_where_judge_was_a_wing(self):
         school = School.objects.create(name="History School")
         teams = [

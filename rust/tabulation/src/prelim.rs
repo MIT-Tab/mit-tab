@@ -367,9 +367,162 @@ mod tests {
     use super::*;
     use crate::{pairing::SideHistory, rankings::Stat};
 
+    fn entrant(id: TeamId, wins: u32, opponents: &[TeamId]) -> Entrant<'_> {
+        Entrant {
+            id,
+            seed: 0,
+            previous_byes: 0,
+            average_score_rounds: 0,
+            has_been_pulled_up: false,
+            opponents,
+            team: PairingTeam {
+                school_id: Some(id),
+                wins,
+                sides: SideHistory { gov: 0, opp: 0 },
+                hit_pull_up: false,
+            },
+            ranking: Score::new(&[(Stat::Wins, f64::from(wins)), (Stat::CoinFlip, id as f64)])
+                .unwrap(),
+        }
+    }
+
+    fn policy(current_round: u32) -> Policy {
+        Policy {
+            current_round,
+            total_rounds: 5,
+            minimum_byes: 0,
+            fair_bye: 1,
+            random_second_round: false,
+            weights: PairingWeights {
+                power_pairing_multiple: -1,
+                high_opp_penalty: 0,
+                higher_opp_penalty: -10,
+                high_gov_penalty: -100,
+                same_school_penalty: -1000,
+                hit_pull_up_before: -10000,
+                hit_team_before: -100000,
+            },
+        }
+    }
+
+    /// Who meets whom, lower ID first.
+    fn meetings(entrants: &[Entrant<'_>], policy: &Policy) -> Vec<(TeamId, TeamId)> {
+        let mut pairs: Vec<_> = plan_prelim(entrants, policy)
+            .unwrap()
+            .debates
+            .iter()
+            .map(|row| {
+                (
+                    row.government.min(row.opposition),
+                    row.government.max(row.opposition),
+                )
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn the_bye_goes_to_the_lowest_team_that_has_not_had_one() {
+        // A bye counts as a win, so every team that had one is in a winning bracket.
+        for minimum_byes in [0, 1] {
+            let policy = Policy {
+                minimum_byes,
+                ..policy(3)
+            };
+            let mut entrants =
+                [(1, 2), (2, 2), (3, 1), (4, 1), (5, 1)].map(|(id, wins)| entrant(id, wins, &[]));
+            assert_eq!(plan_prelim(&entrants, &policy).unwrap().byes, [5]);
+            entrants[4].previous_byes = 1;
+            assert_eq!(plan_prelim(&entrants, &policy).unwrap().byes, [4]);
+        }
+    }
+
+    #[test]
+    fn teams_that_already_met_are_kept_apart() {
+        // By rank alone 1 meets 4 and 2 meets 3, but both pairs have met.
+        let met = [[4], [3], [2], [1]];
+        let entrants = [0, 1, 2, 3].map(|i| entrant(i as TeamId + 1, 1, &met[i]));
+        let plan = plan_prelim(&entrants, &policy(3)).unwrap();
+        assert_eq!(plan.debates.len(), 2);
+        for debate in plan.debates {
+            assert_ne!(debate.government + debate.opposition, 5);
+        }
+    }
+
+    #[test]
+    fn round_one_byes_follow_the_seed_policy() {
+        for minimum_byes in [0, 1] {
+            let policy = Policy {
+                minimum_byes,
+                ..policy(1)
+            };
+            let mut entrants = [1, 2, 3, 4, 5, 6, 7].map(|id| entrant(id, 0, &[]));
+            for unseeded in 0..entrants.len() {
+                for (index, team) in entrants.iter_mut().enumerate() {
+                    team.seed = if index == unseeded { 0 } else { 3 };
+                }
+                let byes = plan_prelim(&entrants, &policy).unwrap().byes;
+                assert_eq!(byes, [entrants[unseeded].id]);
+            }
+        }
+    }
+
+    #[test]
+    fn best_meets_worst_with_unscored_teams_in_the_middle() {
+        let mut entrants = [1, 2, 3, 4].map(|id| entrant(id, 2, &[]));
+        assert_eq!(meetings(&entrants, &policy(3)), [(1, 4), (2, 3)]);
+        // Byes and forgiven absences only earn averages, so rank says little.
+        entrants[0].average_score_rounds = 2;
+        assert_eq!(meetings(&entrants, &policy(3)), [(1, 3), (2, 4)]);
+    }
+
+    #[test]
+    fn an_odd_bracket_pulls_up_the_lowest_team_not_pulled_up_before() {
+        for minimum_byes in [0, 1] {
+            let policy = Policy {
+                minimum_byes,
+                ..policy(4)
+            };
+            // Nobody has one win, so with minimum byes the pull-up skips that bracket.
+            let lower = 1 - minimum_byes as u32;
+            let wins = [2, 2, 2, lower, lower, lower, 0];
+            let mut entrants =
+                [0, 1, 2, 3, 4, 5, 6].map(|i| entrant(i as TeamId + 1, wins[i], &[]));
+            let pulled_up = |entrants: &[Entrant<'_>]| {
+                let plan = plan_prelim(entrants, &policy).unwrap();
+                assert_eq!(plan.byes, [7]);
+                plan.debates.iter().find_map(|debate| debate.pulled_up)
+            };
+            assert_eq!(pulled_up(&entrants), Some(6));
+            entrants[5].has_been_pulled_up = true;
+            assert_eq!(pulled_up(&entrants), Some(5));
+        }
+    }
+
+    #[test]
+    fn a_random_second_round_never_repeats_a_debate() {
+        let policy = Policy {
+            random_second_round: true,
+            ..policy(2)
+        };
+        for met in [[2, 1, 4, 3], [3, 4, 1, 2], [4, 3, 2, 1]] {
+            let met = met.map(|id| [id]);
+            let entrants = [0, 1, 2, 3].map(|i| entrant(i as TeamId + 1, 1, &met[i]));
+            for (first, second) in meetings(&entrants, &policy) {
+                assert_ne!(met[first as usize - 1], [second]);
+            }
+        }
+        let only_each_other = [entrant(1, 1, &[2]), entrant(2, 1, &[1])];
+        assert_eq!(
+            plan_prelim(&only_each_other, &policy),
+            Err(PairingError::UnpairableBracket)
+        );
+    }
+
     #[test]
     fn a_middle_team_already_pulled_up_is_not_removed_from_its_old_bracket_again() {
-        let entrants: Vec<_> = [
+        let entrants = [
             (1, 3, 0, false),
             (2, 2, 3, false),
             (3, 2, 0, true),
@@ -377,44 +530,14 @@ mod tests {
             (5, 1, 0, false),
             (6, 0, 0, false),
         ]
-        .into_iter()
-        .map(|(id, wins, average, pulled_up)| Entrant {
-            id,
-            seed: 0,
-            previous_byes: 0,
-            average_score_rounds: average,
-            has_been_pulled_up: pulled_up,
-            opponents: &[],
-            team: PairingTeam {
-                school_id: None,
-                wins,
-                sides: SideHistory { gov: 0, opp: 0 },
-                hit_pull_up: false,
+        .map(
+            |(id, wins, average_score_rounds, has_been_pulled_up)| Entrant {
+                average_score_rounds,
+                has_been_pulled_up,
+                ..entrant(id, wins, &[])
             },
-            ranking: Score::new(&[(Stat::Wins, f64::from(wins)), (Stat::CoinFlip, id as f64)])
-                .unwrap(),
-        })
-        .collect();
-        let plan = plan_prelim(
-            &entrants,
-            &Policy {
-                current_round: 4,
-                total_rounds: 5,
-                minimum_byes: 0,
-                fair_bye: 1,
-                random_second_round: false,
-                weights: PairingWeights {
-                    power_pairing_multiple: -1,
-                    high_opp_penalty: 0,
-                    higher_opp_penalty: -10,
-                    high_gov_penalty: -100,
-                    same_school_penalty: -1000,
-                    hit_pull_up_before: -10000,
-                    hit_team_before: -100000,
-                },
-            },
-        )
-        .unwrap();
+        );
+        let plan = plan_prelim(&entrants, &policy(4)).unwrap();
         assert_eq!(plan.debates.len(), 3);
         assert!(plan.byes.is_empty());
         assert_eq!(plan.debates[0].pulled_up, Some(2));

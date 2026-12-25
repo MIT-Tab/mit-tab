@@ -2,9 +2,6 @@ import pytest
 from django.urls import reverse
 
 from mittab.apps.registration.models import RegistrationConfig
-from mittab.apps.registration.tests.test_registration_admin import (  # pylint: disable=unused-import
-    fixture_logged_in_admin_client,
-)
 from mittab.apps.tab.models import Judge, School, Scratch, TabSettings, Team
 from mittab.libs.cacheing import cache_logic
 
@@ -24,41 +21,41 @@ def isolate_tab_settings_cache(settings, tmp_path):
 
 @pytest.mark.django_db
 def test_opening_disc_scratches_requires_judge_list_publication_confirmation(
-        logged_in_admin_client):
+        admin_client):
     TabSettings.set("judges_public", 0)
     # Warm the cache before changing visibility.
     assert TabSettings.get("judges_public") == 0
     url = reverse("registration_admin")
     settings_data = {"disc_scratches_open": "on", "disc_scratch_quantity": "2"}
 
-    response = logged_in_admin_client.post(url, settings_data)
+    response = admin_client.post(url, settings_data)
     assert response.status_code == 200
     assert "disc_scratches_open" in response.context["form"].errors
     assert not RegistrationConfig.get_active().disc_scratches_open
     assert TabSettings.get("judges_public") == 0
 
-    response = logged_in_admin_client.post(
+    response = admin_client.post(
         url, {**settings_data, "confirm_judge_list_publication": "true"},
     )
     assert response.status_code == 302
     assert RegistrationConfig.get_active().disc_scratches_open
     assert TabSettings.get("judges_public") == 1
-    public_response = logged_in_admin_client.get(reverse("public_judges"))
+    public_response = admin_client.get(reverse("public_judges"))
     assert public_response.status_code == 200
 
 
 @pytest.mark.django_db
-def test_judge_list_cannot_be_hidden_until_disc_scratches_close(logged_in_admin_client):
+def test_judge_list_cannot_be_hidden_until_disc_scratches_close(admin_client):
     TabSettings.set("judges_public", 1)
     registration_url = reverse("registration_admin")
     tab_settings_url = reverse("settings_form")
-    response = logged_in_admin_client.post(registration_url, {
+    response = admin_client.post(registration_url, {
         "disc_scratches_open": "on",
         "disc_scratch_quantity": "1",
     })
     assert response.status_code == 302  # Public list needs no confirmation.
 
-    response = logged_in_admin_client.get(tab_settings_url)
+    response = admin_client.get(tab_settings_url)
     assert response.context["form"].fields["setting_judges_public"].disabled
     assert b"Close disc scratches before hiding the judge list." in response.content
 
@@ -68,13 +65,13 @@ def test_judge_list_cannot_be_hidden_until_disc_scratches_close(logged_in_admin_
         for field in response.context["form"]
         if field.value() is not None and field.name != "setting_judges_public"
     }
-    response = logged_in_admin_client.post(tab_settings_url, form_data)
+    response = admin_client.post(tab_settings_url, form_data)
     assert response.status_code == 302, response.context["form"].errors
     assert TabSettings.get("judges_public") == 1
 
-    logged_in_admin_client.post(registration_url, {"disc_scratch_quantity": "1"})
+    admin_client.post(registration_url, {"disc_scratch_quantity": "1"})
     assert TabSettings.get("judges_public") == 1
-    response = logged_in_admin_client.post(tab_settings_url, form_data)
+    response = admin_client.post(tab_settings_url, form_data)
     assert response.status_code == 302, response.context["form"].errors
     assert TabSettings.get("judges_public") == 0
 

@@ -76,3 +76,9 @@ bug, run `uv run python bin/check-ci-test-timings -o addopts=`; this should fail
 After CI completes, download the completed job's step data and compare the maximum
 shard runtime and workflow elapsed time with the baseline above. Use the repository
 CI watcher to wait for completion; do not manually poll live runs.
+
+## Later changes
+
+`web-tests` is gone. Its fifteen browser tests already run against the Rust server
+in `lint`, which is the server that ships. `build` uses one container because the
+backend tests left take about a minute.
