@@ -42,7 +42,6 @@
   "cache_refresh": "/cache_refresh",
   "manage_room_tags": "/manage-room-tags",
   "manual_backup": "/pairing/backup/",
-  "manual_backup_without_scratches": "",
   "outround_assign_judges": "/outround_pairing/assign_judges/",
   "outround_assign_rooms": "/outround_pairing/assign_rooms/",
   "outround_pairing_view_default": "/outround_pairing",
