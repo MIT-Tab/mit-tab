@@ -4911,6 +4911,8 @@ def test_native_registration_create_edit_privacy_and_delete():
 
 @pytest.mark.django_db(transaction=True)
 def test_registration_portal_template_matches_django(html_assets):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     school = School.objects.create(name="North & East University")
     other = School.objects.create(name="South <West> College")
     TabSettings.set("tot_rounds", 2)
@@ -10783,6 +10785,8 @@ def admin_edit_proof(body):
 
 @pytest.mark.django_db(transaction=True)
 def test_auth_admin_screens_and_mutations_match_django(html_assets, subtests):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     from django.contrib.admin.models import CHANGE, LogEntry
     from django.contrib.auth.hashers import check_password, make_password
     from django.contrib.auth.models import Permission
@@ -10961,6 +10965,8 @@ def test_auth_admin_screens_and_mutations_match_django(html_assets, subtests):
 @pytest.mark.parametrize("model", ("user", "group"))
 @pytest.mark.parametrize("mode", ("direct", "bulk"))
 def test_auth_admin_deletion_requires_current_confirmation(html_assets, model, mode):
+    prepared = rust_command("migrate", connection.settings_dict["NAME"])
+    assert prepared.returncode == 0, prepared.stderr
     from django.contrib.admin.models import ADDITION, LogEntry
     from django.contrib.auth.models import Permission
 
