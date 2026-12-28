@@ -21,7 +21,8 @@ def test_every_icon_in_use_has_its_rule():
     used = {
         name for folder, pattern in ICON_SOURCES.items()
         for path in (ROOT / folder).rglob(pattern)
-        for name in re.findall(r"\bfa-[a-z0-9-]+", path.read_text())
+        # A name built from parts gives a bare "fa-" here, which no rule matches.
+        for name in re.findall(r"\bfa-[a-z0-9-]*", path.read_text())
     }
     assert "fa-eye-slash" in used
     assert used - listed == set()
