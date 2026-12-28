@@ -1,10 +1,12 @@
 """Pages must show without waiting for servers that other companies run."""
+from hashlib import sha256
 from pathlib import Path
 import re
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
+STYLES = ROOT / "assets/css"
 ICON_SOURCES = {
     "assets/js": "*.js",
     "mittab/apps": "*.py",
@@ -15,7 +17,7 @@ ICON_SOURCES = {
 
 
 def test_every_icon_in_use_has_its_rule():
-    styles = (ROOT / "assets/css/icons.scss").read_text()
+    styles = (STYLES / "icons.scss").read_text()
     listed = {f"fa-{name}" for name in re.findall(r'^  "([^"]+)": "\\', styles, re.M)}
     listed.update(re.findall(r"^\.(fa-\w+) ", styles, re.M))
     used = {
@@ -28,11 +30,26 @@ def test_every_icon_in_use_has_its_rule():
     assert used - listed == set()
 
 
+def test_the_icon_font_matches_the_list():
+    codes = re.findall(
+        r'^  "[^"]+": "\\([0-9a-f]+)"', (STYLES / "icons.scss").read_text(), re.M
+    )
+    font = (STYLES / "_icon-font.scss").read_text()
+    fonts = re.findall(r'base64,([^"]+)"', font)
+    assert codes and len(fonts) == 2
+    check = sha256(" ".join([*sorted(codes), *fonts]).encode()).hexdigest()
+    assert f"// {check}\n" in font, "Run bin/update-icon-font"
+
+
 @pytest.mark.parametrize("name", ["base/__normal", "base/__wide", "public/home"])
 def test_shared_pages_do_not_wait_for_outside_files(name):
     page = (ROOT / f"mittab/templates/{name}.html").read_text()
     outside = re.findall(r"<(?:link|script)\b[^>]*https?://[^>]*>", page)
     assert [tag for tag in outside if 'media="print" onload' not in tag] == []
-    for styles in (ROOT / "assets/css").rglob("*.scss"):
-        if styles.name != "bracket.scss":  # only the bracket page loads this one
-            assert "@import url(" not in styles.read_text(), styles.name
+    for path in STYLES.rglob("*.scss"):
+        styles = path.read_text()
+        if path.name != "bracket.scss":  # only the bracket page loads this one
+            assert not re.search(r"""url\(["']?(https?:)?//""", styles), path.name
+        if path.name not in {"icons.scss", "_icon-font.scss"}:
+            # The font only holds icons from the list in icons.scss.
+            assert not re.search(r"Font Awesome|\\f[0-9a-f]{3}\b", styles), path.name

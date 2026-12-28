@@ -1,0 +1,63 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["brotli==1.2.0", "fonttools==4.60.1"]
+# ///
+"""Rebuild assets/css/_icon-font.scss from the list of icons in assets/css/icons.scss."""
+
+import base64
+import hashlib
+import io
+from pathlib import Path
+import re
+import urllib.request
+
+from fontTools import subset
+from fontTools.ttLib import TTFont
+
+CSS = Path(__file__).resolve().parents[1] / "assets/css"
+SOURCE = "https://use.fontawesome.com/releases/v5.8.2/webfonts/{}.woff2"
+FONTS = {
+    400: ("fa-regular-400", "9da8be2e5def63c77f53ed660306098debe21d622c79756180a4a626ba21c6af"),
+    900: ("fa-solid-900", "0fe6a4357505cb0d3ca8ba0671ad57df6b7410ca02cb8065eed58e2c0381e640"),
+}
+
+codes = sorted(re.findall(r'^  "[^"]+": "\\([0-9a-f]+)"', (CSS / "icons.scss").read_text(), re.M))
+missing = {int(code, 16) for code in codes}
+rules, fonts = [], []
+for weight, (name, digest) in FONTS.items():
+    # The server refuses Python's own name.
+    page = urllib.request.Request(SOURCE.format(name), headers={"User-Agent": "icon-font-update"})
+    with urllib.request.urlopen(page, timeout=30) as reply:
+        original = reply.read()
+    if hashlib.sha256(original).hexdigest() != digest:
+        raise SystemExit(f"{name}.woff2 is not the file this script was written for.")
+    # New bounding boxes would shift some icons by a fraction of a pixel, and a new date would change
+    # the file on every run.
+    font = TTFont(io.BytesIO(original), recalcBBoxes=False, recalcTimestamp=False)
+    keep = font.getBestCmap().keys() & {int(code, 16) for code in codes}
+    missing -= keep
+    options = subset.Options(layout_features=[], name_IDs=[0], notdef_outline=False)
+    options.drop_tables += ["FFTM", "GDEF"]
+    cutter = subset.Subsetter(options)
+    cutter.populate(unicodes=keep)
+    cutter.subset(font)
+    font.flavor = "woff2"
+    small = io.BytesIO()
+    font.save(small)
+    fonts.append(base64.b64encode(small.getvalue()).decode())
+    rules.append(f"""
+@font-face {{
+  font-family: "Font Awesome 5 Free";
+  font-style: normal;
+  font-weight: {weight};
+  src: url("data:font/woff2;base64,{fonts[-1]}")
+    format("woff2");
+}}
+""")
+if missing:
+    raise SystemExit(f"Font Awesome 5.8.2 has no icon for {', '.join(f'{code:x}' for code in sorted(missing))}.")
+check = hashlib.sha256(" ".join([*codes, *fonts]).encode()).hexdigest()
+(CSS / "_icon-font.scss").write_text(
+    f"// Made by bin/update-icon-font from the list in icons.scss. Do not edit.\n// {check}\n{''.join(rules)}"
+)

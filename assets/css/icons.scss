@@ -1,15 +1,19 @@
 /*!
  * Rules and icons from Font Awesome Free 5.8.2 by @fontawesome - https://fontawesome.com
+ * The fonts are cut down to the icons this site uses.
  * License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License)
  */
-// Only the icons this site uses, so no page waits for another company's stylesheet. The font files
-// still come from Font Awesome, after the page shows. To use another icon, add its code here.
-// test_outside_files.py fails when a page uses an icon that is not listed.
-$fonts: "https://use.fontawesome.com/releases/v5.8.2/webfonts";
+// The icons are part of our own stylesheet, so no page needs another company's server for them.
+// To use another icon, add its code here and run bin/update-icon-font.
+// test_outside_files.py fails when either step is missing.
+@use "sass:map";
+@use "icon-font";
+
 $icons: (
   "arrow-left": "\f060",
   "arrow-right": "\f061",
   "building": "\f1ad",
+  "chair": "\f6c0",
   "chalkboard-teacher": "\f51c",
   "check": "\f00c",
   "check-circle": "\f058",
@@ -42,20 +46,6 @@ $icons: (
   "upload": "\f093",
 );
 
-@font-face {
-  font-family: "Font Awesome 5 Free";
-  font-style: normal;
-  font-weight: 400;
-  src: url("#{$fonts}/fa-regular-400.woff2") format("woff2");
-}
-
-@font-face {
-  font-family: "Font Awesome 5 Free";
-  font-style: normal;
-  font-weight: 900;
-  src: url("#{$fonts}/fa-solid-900.woff2") format("woff2");
-}
-
 .fa,
 .far,
 .fas {
@@ -75,4 +65,10 @@ $icons: (
 
 @each $name, $code in $icons {
   .fa-#{$name}::before { content: $code; }
+}
+
+.chair small::after {
+  content: " #{map.get($icons, "chair")}";
+  font-family: "Font Awesome 5 Free";
+  font-weight: 900;
 }
