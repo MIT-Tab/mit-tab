@@ -1,8 +1,11 @@
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::HashMap, path::PathBuf, sync::LazyLock};
 
+use aws_lc_rs::digest;
 use axum::{
-    http::{HeaderMap, StatusCode},
-    response::{Html, Response},
+    body::Bytes,
+    extract::Path,
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Response},
 };
 use minijinja::{Environment, Value};
 use serde::{Deserialize, Serialize};
@@ -70,6 +73,70 @@ static WEBPACK: LazyLock<WebpackManifest> = LazyLock::new(|| {
 
 pub(crate) fn warm_webpack() {
     let _ = &*WEBPACK;
+    let _ = &*BUNDLES;
+}
+
+pub(crate) fn static_root() -> PathBuf {
+    std::env::var_os("MITTAB_STATIC_ROOT")
+        .unwrap_or_else(|| "staticfiles".into())
+        .into()
+}
+
+/// One of our own scripts or styles. Its link carries a digest of its content, so a browser can
+/// keep it for a year instead of asking on every page view whether it changed.
+struct Bundle {
+    digest: String,
+    kind: &'static str,
+    body: Bytes,
+}
+
+static BUNDLES: LazyLock<HashMap<String, Bundle>> = LazyLock::new(|| {
+    // webpack rewrites these files while the development server is running.
+    if std::env::var("MITTAB_ENV").is_ok_and(|value| value == "development") {
+        return HashMap::new();
+    }
+    std::fs::read_dir(static_root().join("webpack_bundles"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let kind = match path.extension()?.to_str()? {
+                "css" => "text/css; charset=utf-8",
+                "js" => "text/javascript; charset=utf-8",
+                // Scripts name the file that holds their licences.
+                "txt" => "text/plain; charset=utf-8",
+                _ => return None,
+            };
+            let body = Bytes::from(std::fs::read(&path).ok()?);
+            let digest = hex::encode(&digest::digest(&digest::SHA256, &body).as_ref()[..8]);
+            Some((
+                entry.file_name().into_string().ok()?,
+                Bundle { digest, kind, body },
+            ))
+        })
+        .collect()
+});
+
+pub async fn bundle(Path((digest, name)): Path<(String, String)>) -> Response {
+    let Some(bundle) = BUNDLES.get(&name) else {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
+    // During a deploy, a page and its styles can come from different versions. The page gets the
+    // styles we have, but nothing may keep them under the other version's link.
+    let cache = if digest == bundle.digest {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, bundle.kind),
+            (header::CACHE_CONTROL, cache),
+        ],
+        bundle.body.clone(),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -116,7 +183,10 @@ fn bundle_assets(bundle: String) -> Vec<Asset> {
         })
         .map(|name| Asset {
             stylesheet: name.ends_with(".css"),
-            href: format!("/static/webpack_bundles/{name}"),
+            href: match BUNDLES.get(&name) {
+                Some(bundle) => format!("/bundles/{}/{name}", bundle.digest),
+                None => format!("/static/webpack_bundles/{name}"),
+            },
         })
         .collect()
 }

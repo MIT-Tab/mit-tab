@@ -478,13 +478,13 @@ pub(super) fn build(app: App) -> Router {
         )
         .nest_service(
             "/static",
-            tower_http::services::ServeDir::new(
-                std::env::var_os("MITTAB_STATIC_ROOT").unwrap_or_else(|| "staticfiles".into()),
-            ),
+            tower_http::services::ServeDir::new(crate::render::html::static_root()),
         )
         .fallback(crate::admin::fallback)
         .layer(axum::middleware::from_fn(
             crate::integrations::telemetry::request,
         ))
+        // Below the telemetry layer, because a file that never changes needs no trace.
+        .route("/bundles/{digest}/{name}", get(crate::render::html::bundle))
         .with_state(app)
 }

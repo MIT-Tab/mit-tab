@@ -52,7 +52,7 @@ Restart the server after changing Rust code or compiled templates.
 | `MITTAB_DATABASE_ACQUIRE_TIMEOUT_SECONDS` | `5` (standalone) / `10` (shared) | MySQL pool connection acquire timeout (`1..=300`) |
 | `MITTAB_DATABASE_IDLE_TIMEOUT_SECONDS` | SQLx default (standalone) / `30` (shared) | Idle MySQL connection eviction timeout (`1..=3600`) |
 | `MYSQL_SSL_CA` / `MYSQL_CA_CERT` / `MYSQL_SSL_FILENAME` | `tmp/digitalocean-db-ca.pem` | TLS CA bundle required for non-loopback MySQL hosts (`VerifyIdentity`). `bin/start-server.sh` materializes `MYSQL_CA_CERT` or bootstraps managed `*.db.ondigitalocean.com` CAs when no explicit CA is configured. |
-| `MITTAB_STATIC_ROOT` | `staticfiles` | Directory served at `/static/` |
+| `MITTAB_STATIC_ROOT` | `staticfiles` | Directory served at `/static/`. Except in development, pages link to its webpack files at `/bundles/<digest>/`, which browsers keep for a year |
 | `MITTAB_WEBPACK_STATS` | `webpack-stats.json` | Webpack manifest read for asset tags |
 | `MITTAB_SIGNING_KEY` | private Django key if supplied, otherwise random per process | Stable key for native form revisions and notices. Use a separate high-entropy secret of at least 32 bytes per tournament. This key does not enable Django session authentication. |
 | `MITTAB_DJANGO_SECRET_KEY` | unset | Optional key for reading legacy Django-signed cookies and invite links during cutover (see Cutover and rollback) |
