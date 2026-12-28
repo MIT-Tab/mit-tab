@@ -46,6 +46,7 @@
     "webpack-cli": ">=3.3.2"
   },
   "dependencies": {
+    "brackets-viewer": "1.9.1",
     "jquery": "^3.7.1",
     "select2": "^4.0.7-rc.0"
   }

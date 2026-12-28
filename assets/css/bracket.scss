@@ -1,5 +1,3 @@
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap");
-
 .bracket-empty { color: #556270; padding: 2rem 0; text-align: center; }
 
 body.match-modal-open { overflow: hidden; }
@@ -12,6 +10,8 @@ body.match-modal-open { overflow: hidden; }
 
 .brackets-viewer {
   display: inline-flex; gap: 2.5rem;
+
+  .bracket-empty { font-size: 1rem; }
 
   .match, .opponents, .participant {
     box-sizing: border-box !important; margin: 0 !important;

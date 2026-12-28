@@ -1,4 +1,5 @@
 import "../css/bracket.scss";
+import "brackets-viewer/dist/brackets-viewer.min.css";
 import $ from "jquery";
 
 const SELECTOR = "#brackets-viewer-container";
@@ -8,6 +9,19 @@ const TAB_CONFIG = [
 ];
 
 let matchMetadata = {};
+
+// The drawing code is large, so the match list shows without waiting for it.
+const loadViewer = () =>
+  import(
+    /* webpackChunkName: "bracketViewer" */
+    "brackets-viewer/dist/brackets-viewer.min"
+  );
+
+// Fetch it once the list is on screen, so the tab still opens at once.
+const preloadViewer = () =>
+  window.requestAnimationFrame(() =>
+    window.setTimeout(() => loadViewer().catch(() => {})),
+  );
 
 const reshapeParticipants = (useTeamNames, participants = []) =>
   participants.map((entry) => {
@@ -77,19 +91,34 @@ const renderJudges = ($modal, judges) => {
 
 const modalIsOpen = () => !$("#match-metadata-modal").prop("hidden");
 
-const renderBracket = () => {
-  const viewer = window.bracketsViewer;
-  const $container = $(SELECTOR);
-  const payload = window.bracketViewerData;
-  if (!viewer || !viewer.render || !$container.length || !payload) return;
-
+const drawBracket = (payload) => {
   const useTeamNames = $("body").hasClass("show-team-names");
   const data = {
     ...payload,
     participants: reshapeParticipants(useTeamNames, payload.participants),
   };
-  viewer.render(data, { selector: SELECTOR, clear: true });
   matchMetadata = payload.match_metadata || {};
+  return window.bracketsViewer.render(data, {
+    selector: SELECTOR,
+    clear: true,
+  });
+};
+
+const renderBracket = () => {
+  const $container = $(SELECTOR);
+  const payload = window.bracketViewerData;
+  if (!$container.length || !payload) return;
+
+  const showText = (text) =>
+    $container.html($("<div/>", { class: "bracket-empty", text }));
+  showText("Loading bracket...");
+  loadViewer()
+    .then(() => drawBracket(payload))
+    .catch(() =>
+      showText(
+        "The bracket could not load. Select Bracket View again to retry.",
+      ),
+    );
 };
 
 window.renderBracket = renderBracket;
@@ -156,6 +185,7 @@ const initTabs = () => {
   const shouldRender =
     window.location.hash === "#bracket-view" || $bracketPane.hasClass("active");
   if (shouldRender) activateTab("bracket-view", { render: true });
+  else if ($(SELECTOR).length) preloadViewer();
 };
 
 $(document).ready(initTabs);
