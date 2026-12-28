@@ -7453,6 +7453,70 @@ def test_native_staff_pairing_stats_checkin_and_csv():
 
 
 @pytest.mark.django_db(transaction=True)
+def test_team_results_match_django_in_a_fixed_number_of_queries():
+    tab = legacy_tab_session("team-results-tab")
+    TabSettings.set("cur_round", 3)
+    TabSettings.set("tot_rounds", 5)
+    TabSettings.set("lenient_late", 0)
+    school = School.objects.create(name="Team Results School")
+    eve, elodie, zoe, adam = [
+        Debater.objects.create(name=name, novice_status=0) for name in ("Eve", "élodie", "Zoe, Jr", "adam")
+    ]
+    # Two, no, one and three debaters. Some are on several teams.
+    rosters = ((eve, elodie), (), (zoe,), (zoe, eve, adam), (adam,), (elodie, adam), (adam, zoe), ())
+    teams = [Team.objects.create(name=f"Results {i}", school=school, seed=i % 4) for i in range(8)]
+    for team, roster in zip(teams, rosters):
+        team.debaters.add(*roster)
+    a, b, c, d, e, f, g, h = teams
+    won = Round.objects.create(round_number=1, gov_team=a, opp_team=b, victor=Round.GOV)
+    RoundStats.objects.create(round=won, debater=eve, speaks=Decimal("26.5"), ranks=1, debater_role="PM")
+    # A debates twice in round 2, once per side.
+    for gov, opp in ((a, b), (c, d), (e, f), (g, h), (d, a)):
+        Round.objects.create(round_number=2, gov_team=gov, opp_team=opp)
+    # Varsity and novice both have a round of 8.
+    for size, division, gov, opp in ((8, 0, a, b), (8, 1, c, d), (4, 0, e, a)):
+        Outround.objects.create(num_teams=size, type_of_round=division, gov_team=gov, opp_team=opp)
+    # B is in an outround without a seed.
+    for team, division, seed, effective in ((a, 0, 3, 5), (c, 1, 1, 1), (d, 1, 2, 7)):
+        BreakingTeam.objects.create(team=team, type_of_team=division, seed=seed, effective_seed=effective)
+    client = Client()
+    client.cookies["sessionid"] = tab
+
+    def queries_sent():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT SUM(s.COUNT_STAR) FROM performance_schema.events_statements_summary_by_thread_by_event_name s "
+                "JOIN performance_schema.threads t USING (THREAD_ID) WHERE t.PROCESSLIST_DB = DATABASE() "
+                "AND t.PROCESSLIST_ID <> CONNECTION_ID() AND s.EVENT_NAME = 'statement/com/Execute'"
+            )
+            return cursor.fetchone()[0]
+
+    with rust_server() as port:
+        def results(path):
+            status, _, body = request(port, path, cookie=tab)
+            assert status == 200
+            assert json.loads(body) == client.get(path).json(), path
+            return json.loads(body)
+
+        def queries(path):
+            before = queries_sent()
+            assert request(port, path, cookie=tab)[0] == 200
+            return queries_sent() - before
+
+        first = results("/round/1/stats/")[str(a.id)]
+        assert (first["wins"], first["total_speaks"], first["debaters"]) == (1, 26.5, "élodie, Eve")
+        assert len(results("/round/2/stats/")) == 8
+        eight = results("/outround/8/stats/")
+        assert (eight[str(a.id)]["outround_seed"], eight[str(a.id)]["effective_outround_seed"]) == (3, 5)
+        assert "outround_seed" not in eight[str(b.id)]
+        assert len(results("/outround/4/stats/")) == 2
+        assert results("/round/4/stats/") == results("/outround/2/stats/") == {}
+        # Two teams, then eight or four.
+        assert queries("/round/1/stats/") == queries("/round/2/stats/") > 0
+        assert queries("/outround/4/stats/") == queries("/outround/8/stats/") > 0
+
+
+@pytest.mark.django_db(transaction=True)
 def test_round_statistics_and_invalid_historical_pairing_match_django(html_assets):
     TabSettings.set("cur_round", 5)
     TabSettings.set("motions_enabled", 1)
