@@ -1,4 +1,4 @@
-.PHONY: all production web cmd test tests clean
+.PHONY: all production web test tests django-test shell clean
 
 export DJANGO_SETTINGS_MODULE := mittab.settings
 
@@ -7,12 +7,18 @@ all: production
 production:
 	@true
 
+# The Rust server on 127.0.0.1:8001, with webpack watching assets.
 web:
-	uv run python manage.py runserver
+	./bin/dev-server
 
 tests: test
 
+# The Rust workspace tests that CI's lint job runs.
 test:
+	cargo test --locked --workspace --all-targets --manifest-path rust/Cargo.toml
+
+# The Django reference app, used as the parity oracle.
+django-test:
 	uv run ./bin/setup password
 	uv run pytest --reuse-db mittab/
 

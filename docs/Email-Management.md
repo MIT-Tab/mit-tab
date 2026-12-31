@@ -32,9 +32,9 @@ server rechecks eligibility when staff submit a selection.
 
 ## Deployment
 
-Apply the migrations (`uv run python manage.py migrate`) and rebuild frontend
-assets as usual. The new migration removes the unused legacy delivery flag and
-roster baseline. Registrations, team codes, and email logs remain intact.
+Deploy the new server image as usual. The server updates the database schema
+when it starts, which removes the unused legacy delivery flag and roster
+baseline. Registrations, team codes, and email logs remain intact.
 
 Teams without a recorded successful send show **Never sent** and are selected by
 default when eligible. **Needs resend** compares the current team information and

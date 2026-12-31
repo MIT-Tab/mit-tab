@@ -39,8 +39,15 @@ Windows developers should use WSL as described in CONTRIBUTING.md.
   Narrow while iterating, e.g. `"$S/mt-test" mittab/apps/registration -x`.
 - `"$S/mt" <command...>` loads the worktree DB environment, e.g.
   `"$S/mt" uv run python manage.py makemigrations --check --dry-run`.
-- Before handoff run
-  `uv run python bin/check-dependency-age && uv run pylint mittab && npm run lint`.
+- Before handoff run the Rust checks CI's lint job runs, then the dependency,
+  Python and JS lints:
+
+  ```bash
+  cargo fmt --manifest-path rust/Cargo.toml --all --check
+  cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
+  cargo test --locked --workspace --all-targets --manifest-path rust/Cargo.toml
+  uv run python bin/check-dependency-age && uv run pylint mittab && npm run lint
+  ```
 
 ## Dev server and screenshots
 

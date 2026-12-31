@@ -10,7 +10,7 @@ importing data in bulk.
 (batch-data-import)=
 ## Batch Data Import
 
-To import data in bulk: First, navigate to the "File Data Upload" link under
+To import data in bulk: First, navigate to the "Bulk Data Upload" link under
 the "Admin" section of the navigation menu:
 
 Then, you should see a page where you can add a file for judges, rooms and teams:

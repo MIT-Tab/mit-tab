@@ -67,7 +67,7 @@ interface and **remove the No Show** loss.
 
 ## Pairing the First Round
 
-To pair the first round, click "Prepare Next Pairing", check that all of the
+To pair the first round, click "Prepare Next Round", check that all of the
 sanity checks are green, and click "Pair This Round".  While the program is
 pairing you should do absolutely nothing.  Do not add teams, do not navigate
 away, etc ... Depending on the size of your tournament it will take anywhere

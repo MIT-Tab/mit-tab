@@ -195,10 +195,10 @@ Use cases:
 ### Creating a back-up
 
 1. Under the "Backups" menu in the navigation bar, select "View Backups"
-2. Name your backup, then click "Create Manual Backup"
+2. Name your backup, then click "Create"
 3. You will now be redirected to the lists page, where you can see the backup file
-3. (Optional) Click on the backup file and click the "Download Backup" copy to
-   have a local version just in case
+4. (Optional) Click on the backup file and click "Download" to keep a local
+   copy just in case
 
 
 ### Restoring from a back-up
@@ -208,7 +208,8 @@ Use cases:
 2. Under the "Backups" menu, select "View Backups"
 3. Find the back-up you're looking for. Auto-generate back-ups are named
    clearly. Manually backups have a imestamp at the end of them
-4. Click on the back-up and click "Restore From Backup"
+4. Click on the back-up and click "Restore". Check "Replace tournament data
+   with this backup", then click "Restore Backup"
 
 NOTE: You may be logged out after restoring from a back-up. The
 username/password is still the same.

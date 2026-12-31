@@ -17,7 +17,7 @@ We are committed to providing a welcoming and inclusive environment for all cont
 
 ## Getting Started
 
-MIT-Tab is a web application built with Django and used to manage APDA debate tournaments. Before contributing:
+MIT-Tab is a web application written in Rust and used to manage APDA debate tournaments. The original Django app under `mittab/` is kept as the reference for parity tests. Before contributing:
 
 1. Familiarize yourself with [the user documentation](https://mit-tab.readthedocs.io/en/latest/) to understand how the application works
 2. Set up your development environment following the [Development Setup](#development-setup) guide below
@@ -50,7 +50,7 @@ This guide will help you set up a local development environment for MIT-Tab. The
 
 ### Prerequisites
 
-Install Rust 1.94 or later using rustup for the native server. Python and uv run the reference tests.
+Install Rust with rustup for the native server. `rust-toolchain.toml` pins Rust 1.100.0, and rustup installs it on first use. Python and uv run the reference tests.
 
 Before you begin, ensure you have:
 - Git installed
@@ -97,8 +97,8 @@ Run these SQL commands to create the database and user for the application:
 
 ```sql
 CREATE DATABASE mittab;
-CREATE USER 'django'@'%' IDENTIFIED BY 'your_password';
-GRANT ALL PRIVILEGES ON *.* TO 'django'@'%' WITH GRANT OPTION;
+CREATE USER 'mittab'@'localhost' IDENTIFIED BY 'your_password';
+GRANT ALL PRIVILEGES ON *.* TO 'mittab'@'localhost';
 FLUSH PRIVILEGES;
 \quit;
 ```
@@ -224,8 +224,8 @@ Run these SQL commands to create the database and user for the application:
 
 ```sql
 CREATE DATABASE mittab;
-CREATE USER 'django'@'%' IDENTIFIED BY 'your_password';
-GRANT ALL PRIVILEGES ON *.* TO 'django'@'%' WITH GRANT OPTION;
+CREATE USER 'mittab'@'localhost' IDENTIFIED BY 'your_password';
+GRANT ALL PRIVILEGES ON *.* TO 'mittab'@'localhost';
 FLUSH PRIVILEGES;
 \quit;
 ```
@@ -316,12 +316,13 @@ Before submitting a PR, run the Rust, Python reference, and asset checks.
 ```bash
 cargo fmt --manifest-path rust/Cargo.toml --all --check
 cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path rust/Cargo.toml --workspace --all-targets
 uv run python bin/check-dependency-age
 uv run pylint mittab
 npm run lint
 ```
 
-The CI pipeline automatically runs PyLint checks on all PRs.
+The CI pipeline runs these checks on all PRs.
 
 #### Testing
 
