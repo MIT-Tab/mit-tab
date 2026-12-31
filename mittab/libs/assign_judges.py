@@ -685,9 +685,11 @@ def judge_conflict(judge, team1, team2, allow_rejudges=None):
         return has_scratches or has_school_conflict
 
 def is_bubble_round(pairing, round_number):
-    gov_losses = round_number - tab_logic.stats.tot_wins(pairing.gov_team)
-    opp_losses = round_number - tab_logic.stats.tot_wins(pairing.opp_team)
-    return (gov_losses == 1) or (opp_losses == 1)
+    """Exactly one team has exactly one loss going into ``round_number``."""
+    debated = round_number - 1
+    gov_losses = debated - tab_logic.stats.tot_wins(pairing.gov_team)
+    opp_losses = debated - tab_logic.stats.tot_wins(pairing.opp_team)
+    return (gov_losses == 1) != (opp_losses == 1)
 
 
 def had_judge(judge, team):

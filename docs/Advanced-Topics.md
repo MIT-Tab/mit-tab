@@ -53,7 +53,7 @@ Below is a reference table of available settings. Most can be modified through t
 +--------------------------+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | `decimal_speaks`         | `0`           | Controls the allowed precision for speaker points on ballots: `0` for whole numbers only, `1` for half points, `2` for one decimal digit, and `3` for two decimal digits                                                                                                                                                                                               |
 +--------------------------+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-| `lenient_late`           | `0`           | The latest round where people who do not show up are given average speaks instead of speaks of 0 by default. Note: This only applies _before_ the round. If you change this after the round was paired, it will not take effect. You can manually allow a lenient_late in the admin interface. Docs coming soon.                                                       |
+| `lenient_late`           | `0`           | The latest round where people who do not show up are given average speaks instead of speaks of 0. This setting is applied whenever standings are computed, so changing it later also re-scores no-shows in earlier rounds.                                                                                                                                             |
 +--------------------------+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | `pairing_released`       | `0`           | Check this to make pairings publicly visible, uncheck when they are not                                                                                                                                                                                                                                                                                                |
 +--------------------------+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -118,11 +118,11 @@ where forfeits should default to average speaks. For example, setting it to `1` 
 default any forfeits in round 1 to use average speaks. Setting it to `4` would
 make it the default behavior for rounds 1-4.
 
-To override the default behavior for a specific team in a specific round, navigate to the admin
-interface and click on the "No shows" link. You will now see a list of links
-formatted as `{Team name} was a no-show for round {round number}`. Find the
-team and round that you want to override, check/uncheck the "lenient late"
-option, and click "save".
+The setting is applied every time standings are computed, not when a round is
+paired. Changing it later re-scores no-shows in earlier rounds too: lowering it
+gives those teams 0 speaks again, and raising it gives earlier no-shows average
+speaks. This changes standings, later pairings and the break, so pick a value
+before the tournament starts. There is no per-team override.
 
 (modifying-the-pairing-algorithm)=
 ## Modifying the Pairing Algorithm
