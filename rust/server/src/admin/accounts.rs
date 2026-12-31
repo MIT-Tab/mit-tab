@@ -40,17 +40,50 @@ pub fn routes() -> Router<App> {
         }
         router = router.route(&format!("{root}{{id}}/history/"), get(entry));
     }
-    router.route("/admin/auth/user/{id}/password/", get(entry).post(entry))
+    router
+        .route("/admin/auth/user/{id}/password/", get(entry).post(entry))
+        .route(OWN_PASSWORD, get(own_password).post(own_password))
 }
 
 const USERS: &str = "/admin/auth/user/";
 const GROUPS: &str = "/admin/auth/group/";
+/// Target of the admin header's "Change password" link.
+const OWN_PASSWORD: &str = "/admin/password_change/";
 
 async fn entry(
     State(app): State<App>,
     Extension(actor): Extension<Actor>,
     uri: Uri,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    dispatch(app, actor, uri.path(), raw, headers, method, body).await
+}
+
+/// The signed-in user's own password form, served by the same form, CSRF check
+/// and handler as `/admin/auth/user/{id}/password/`.
+async fn own_password(
+    State(app): State<App>,
+    Extension(actor): Extension<Actor>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    let Actor::User { id, .. } = actor else {
+        return access::access_denied();
+    };
+    let path = format!("{USERS}{id}/password/");
+    dispatch(app, actor, &path, raw, headers, method, body).await
+}
+
+async fn dispatch(
+    app: App,
+    actor: Actor,
+    path: &str,
+    raw: Option<String>,
     headers: HeaderMap,
     method: Method,
     body: Bytes,
@@ -64,7 +97,6 @@ async fn entry(
     else {
         return access::access_denied();
     };
-    let path = uri.path();
     let user = path.starts_with(USERS);
     let rest = path
         .strip_prefix(if user { USERS } else { GROUPS })

@@ -34,7 +34,6 @@
 {% url "confirm_start_tourny" as confirm_start_new_tourny %}
 {% url "upload_data" as upload_data %}
 {% url "manual_backup" as backup %}
-{% url "manual_backup_without_scratches" as backup_without_scratches %}
 {% url "view_backups" as view_backups %}
 {% url "view_scratches" as view_scratches %}
 {% url "add_scratch" as add_scratch %}
@@ -185,7 +184,7 @@
             <a class="dropdown-item {% active request upload_data %}" href="{{ upload_data|with_return_to }}">Bulk Data Upload</a>
             {% endif %}
             {% if user.is_superuser %}
-            <a class="dropdown-item {% active request confirm_start_new_tourney %}" href="{{ confirm_start_new_tourny|with_return_to }}">New Tournament</a>
+            <a class="dropdown-item {% active request confirm_start_new_tourny %}" href="{{ confirm_start_new_tourny|with_return_to }}">New Tournament</a>
             <a class="dropdown-item" href="/admin">Admin Interface</a>
             {% endif %}
           </div>
