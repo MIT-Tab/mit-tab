@@ -19,6 +19,7 @@ pub struct Entrant<'a> {
     pub previous_byes: usize,
     pub average_score_rounds: usize,
     pub has_been_pulled_up: bool,
+    pub forfeited_first_round: bool,
     pub opponents: &'a [TeamId],
 }
 
@@ -28,6 +29,7 @@ pub struct Policy {
     pub minimum_byes: i32,
     pub fair_bye: i32,
     pub random_second_round: bool,
+    pub exclude_r1_forfeit_pullups: bool,
     pub weights: PairingWeights,
 }
 
@@ -50,6 +52,7 @@ pub enum PairingError {
     DuplicateTeam(TeamId),
     InvalidRecord(TeamId),
     InvalidByeCount(ByeCountError),
+    NoEligiblePullup,
     UnpairableBracket,
     Matching(MatchError),
 }
@@ -187,6 +190,24 @@ fn assign_byes(
     remaining.retain(|team| !byes.contains(team));
 }
 
+fn pullup_index(
+    entrants: &[Entrant<'_>],
+    bracket: &[usize],
+    policy: &Policy,
+) -> Result<usize, PairingError> {
+    if bracket.is_empty() {
+        return Err(PairingError::UnpairableBracket);
+    }
+    // A repeat pull-up is a last resort. The forfeit exclusion still applies.
+    let eligible =
+        |&team: &usize| !policy.exclude_r1_forfeit_pullups || !entrants[team].forfeited_first_round;
+    bracket
+        .iter()
+        .rposition(|team| eligible(team) && !entrants[*team].has_been_pulled_up)
+        .or_else(|| bracket.iter().rposition(eligible))
+        .ok_or(PairingError::NoEligiblePullup)
+}
+
 fn even_brackets(
     entrants: &[Entrant<'_>],
     mut remaining: Vec<usize>,
@@ -237,11 +258,7 @@ fn even_brackets(
                 bucket.checked_sub(1)
             }
             .ok_or(PairingError::UnpairableBracket)?;
-            let best_donor = brackets[donor]
-                .iter()
-                .rposition(|&team| !entrants[team].has_been_pulled_up)
-                .or_else(|| brackets[donor].len().checked_sub(1))
-                .ok_or(PairingError::UnpairableBracket)?;
+            let best_donor = pullup_index(entrants, &brackets[donor], policy)?;
             let pulled = brackets[donor].remove(best_donor);
             pullups.insert(pulled);
             let recipients = &mut brackets[bucket];
@@ -367,23 +384,14 @@ mod tests {
     use super::*;
     use crate::{pairing::SideHistory, rankings::Stat};
 
-    #[test]
-    fn a_middle_team_already_pulled_up_is_not_removed_from_its_old_bracket_again() {
-        let entrants: Vec<_> = [
-            (1, 3, 0, false),
-            (2, 2, 3, false),
-            (3, 2, 0, true),
-            (4, 1, 0, false),
-            (5, 1, 0, false),
-            (6, 0, 0, false),
-        ]
-        .into_iter()
-        .map(|(id, wins, average, pulled_up)| Entrant {
+    fn entrant(id: TeamId, wins: u32) -> Entrant<'static> {
+        Entrant {
             id,
             seed: 0,
             previous_byes: 0,
-            average_score_rounds: average,
-            has_been_pulled_up: pulled_up,
+            average_score_rounds: 0,
+            has_been_pulled_up: false,
+            forfeited_first_round: false,
             opponents: &[],
             team: PairingTeam {
                 school_id: None,
@@ -393,28 +401,65 @@ mod tests {
             },
             ranking: Score::new(&[(Stat::Wins, f64::from(wins)), (Stat::CoinFlip, id as f64)])
                 .unwrap(),
-        })
-        .collect();
-        let plan = plan_prelim(
-            &entrants,
-            &Policy {
-                current_round: 4,
-                total_rounds: 5,
-                minimum_byes: 0,
-                fair_bye: 1,
-                random_second_round: false,
-                weights: PairingWeights {
-                    power_pairing_multiple: -1,
-                    high_opp_penalty: 0,
-                    higher_opp_penalty: -10,
-                    high_gov_penalty: -100,
-                    same_school_penalty: -1000,
-                    hit_pull_up_before: -10000,
-                    hit_team_before: -100000,
-                },
+        }
+    }
+
+    fn policy(current_round: u32) -> Policy {
+        Policy {
+            current_round,
+            total_rounds: 5,
+            minimum_byes: 0,
+            fair_bye: 1,
+            random_second_round: false,
+            exclude_r1_forfeit_pullups: false,
+            weights: PairingWeights {
+                power_pairing_multiple: -1,
+                high_opp_penalty: 0,
+                higher_opp_penalty: -10,
+                high_gov_penalty: -100,
+                same_school_penalty: -1000,
+                hit_pull_up_before: -10000,
+                hit_team_before: -100000,
             },
-        )
-        .unwrap();
+        }
+    }
+
+    #[test]
+    fn first_round_forfeit_exclusion_precedes_the_repeat_pullup_fallback() {
+        let mut teams = [entrant(1, 2), entrant(2, 1), entrant(3, 1), entrant(4, 1)];
+        let mut rules = policy(3);
+        teams[3].forfeited_first_round = true;
+        let pulled = |teams: &[Entrant<'_>], rules: &Policy| {
+            plan_prelim(teams, rules).unwrap().debates[0].pulled_up
+        };
+        assert_eq!(pulled(&teams, &rules), Some(4));
+        rules.exclude_r1_forfeit_pullups = true;
+        assert_eq!(pulled(&teams, &rules), Some(3));
+        teams[2].has_been_pulled_up = true;
+        assert_eq!(pulled(&teams, &rules), Some(2));
+        teams[1].has_been_pulled_up = true;
+        assert_eq!(pulled(&teams, &rules), Some(3));
+        teams[1].forfeited_first_round = true;
+        teams[2].forfeited_first_round = true;
+        assert_eq!(
+            plan_prelim(&teams, &rules),
+            Err(PairingError::NoEligiblePullup)
+        );
+    }
+
+    #[test]
+    fn a_middle_team_already_pulled_up_is_not_removed_from_its_old_bracket_again() {
+        let mut entrants = [
+            entrant(1, 3),
+            entrant(2, 2),
+            entrant(3, 2),
+            entrant(4, 1),
+            entrant(5, 1),
+            entrant(6, 0),
+        ];
+        entrants[1].average_score_rounds = 3;
+        entrants[2].has_been_pulled_up = true;
+        let plan = plan_prelim(&entrants, &policy(4)).unwrap();
         assert_eq!(plan.debates.len(), 3);
         assert!(plan.byes.is_empty());
         assert_eq!(plan.debates[0].pulled_up, Some(2));

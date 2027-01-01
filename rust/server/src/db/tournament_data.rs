@@ -3,11 +3,13 @@ use std::{collections::HashMap, future::poll_fn};
 use mittab_tabulation::{
     ballots::{Ballot, Round, RoundFilter, ScoringPolicy, TeamAttendance, TeamId, speaker_points},
     pairing::{PairingTeam, SideHistory},
-    prelim::{Entrant, PairingPlan, Policy, plan_prelim},
+    prelim::{Entrant, PairingError, PairingPlan, Policy, plan_prelim},
     rankings::{Score, Stat},
     standings::{Speaker, Standing, Team, speaker_standings, team_standings},
 };
 use sqlx::{Either, FromRow, MySqlConnection, Row};
+
+use crate::domain::Victor;
 
 pub type TeamAndSpeakerScores = (HashMap<TeamId, Score>, HashMap<i32, Score>);
 
@@ -49,6 +51,7 @@ struct TeamHistory {
     pullups: usize,
     faced_pullup: bool,
     forfeit_wins: usize,
+    forfeited_first_round: bool,
     opponents: Vec<TeamId>,
 }
 
@@ -208,7 +211,7 @@ impl TournamentData {
             let number = row.round_number;
             let government = i64::from(row.gov_team_id);
             let opposition = i64::from(row.opp_team_id);
-            let victor = crate::domain::Victor::from_db(row.victor);
+            let victor = Victor::from_db(row.victor);
             let pullup = row.pullup;
             {
                 let government_history = history.entry(government).or_default();
@@ -216,6 +219,8 @@ impl TournamentData {
                 government_history.pullups += usize::from(pullup == 1);
                 government_history.faced_pullup |= pullup == 2;
                 government_history.forfeit_wins += usize::from(victor.gov_forfeit_win());
+                government_history.forfeited_first_round |=
+                    number == 1 && matches!(victor, Victor::OppForfeit | Victor::AllDrop);
                 government_history.opponents.push(opposition);
             }
             {
@@ -224,6 +229,8 @@ impl TournamentData {
                 opposition_history.pullups += usize::from(pullup == 2);
                 opposition_history.faced_pullup |= pullup == 1;
                 opposition_history.forfeit_wins += usize::from(victor.opp_forfeit_win());
+                opposition_history.forfeited_first_round |=
+                    number == 1 && matches!(victor, Victor::GovForfeit | Victor::AllDrop);
                 opposition_history.opponents.push(government);
             }
             let outcome = victor.to_outcome();
@@ -341,18 +348,18 @@ impl TournamentData {
                 let score = scores[&team.id];
                 let history = self.history.get(&team.id).unwrap_or(&empty);
                 let previous_byes = self.byes.get(&team.id).map_or(0, Vec::len);
-                let lenient_no_shows = self.no_shows.get(&team.id).map_or(0, |rounds| {
-                    rounds
-                        .iter()
-                        .filter(|&&round| round <= lenient_late)
-                        .count()
-                });
+                let no_shows = self.no_shows.get(&team.id).map_or(&[][..], Vec::as_slice);
+                let lenient_no_shows = no_shows
+                    .iter()
+                    .filter(|&&round| round <= lenient_late)
+                    .count();
                 Entrant {
                     id: team.id,
                     seed: team.seed,
                     previous_byes,
                     ranking: score,
                     has_been_pulled_up: history.pullups > 0,
+                    forfeited_first_round: history.forfeited_first_round || no_shows.contains(&1),
                     average_score_rounds: previous_byes + lenient_no_shows + history.forfeit_wins,
                     opponents: &history.opponents,
                     team: PairingTeam {
@@ -367,8 +374,10 @@ impl TournamentData {
                 }
             })
             .collect();
-        let mut plan = plan_prelim(&entrants, policy)
-            .map_err(|_| "Could not pair the teams with the current results and settings.")?;
+        let mut plan = plan_prelim(&entrants, policy).map_err(|error| match error {
+            PairingError::NoEligiblePullup => "Every team in the lower bracket forfeited round 1. Check attendance and results or turn off “Exclude round 1 forfeits from pull-ups” in Tab Policy.",
+            _ => "Could not pair the teams with the current results and settings.",
+        })?;
         if policy.current_round > 1 && !plan.byes.is_empty() {
             // The legacy pairing logic records byes before ordering the new debates.
             // They count toward opponent strength, including for earlier opponents.

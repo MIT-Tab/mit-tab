@@ -45,9 +45,21 @@ something special check out the dedicated section in
 ### Pullups
 * Pull up from the bottom of the next lowest bracket by win-loss ratio, and
   pair in by speaks.
-* No team will be the pulled up more than once.
+* Teams that have not yet been pulled up take priority. If every eligible team
+  has already been pulled up, the lowest-ranked eligible team is pulled up again.
 * No team will be pulled up more than one bracket.
 * No team will debate the pullup more than once.
+
+To keep teams that forfeited round 1 out of the pull-up pool, enable
+**Exclude round 1 forfeits from pull-ups** in **Tab Settings → Tab Policy**
+and save before pairing. This is off by default. It applies to every later
+preliminary round, including a random round 2.
+
+The rule covers round 1 no-shows even with lenient scoring, the losing side
+of a forfeit, and both teams in an all-drop. Teams that won by forfeit or
+received a bye are still eligible. Scores and bye selection do not change.
+If the entire lower bracket is excluded, MIT Tab leaves the round unchanged.
+Check the round 1 results and attendance, or turn the option off and pair again.
 
 ### Forfeits
 * Winning teams get average speaks and ranks that are recalculated with every

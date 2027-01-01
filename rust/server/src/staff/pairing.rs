@@ -66,6 +66,7 @@ const SETTINGS: &[&str] = &[
     "min_byes",
     "fair_bye",
     "r2_random_within_brackets",
+    "exclude_r1_forfeit_pullups",
     "power_pairing_multiple",
     "high_opp_penalty",
     "higher_opp_penalty",
@@ -658,6 +659,7 @@ fn policy(settings: &Settings, round: i32) -> Policy {
         minimum_byes: settings.integer("min_byes", 0),
         fair_bye: settings.integer("fair_bye", 1),
         random_second_round: settings.integer("r2_random_within_brackets", 0) == 1,
+        exclude_r1_forfeit_pullups: settings.integer("exclude_r1_forfeit_pullups", 0) == 1,
         weights: PairingWeights {
             power_pairing_multiple: settings.integer("power_pairing_multiple", -1),
             high_opp_penalty: settings.integer("high_opp_penalty", 0),

@@ -40,9 +40,6 @@ def reference(teams, settings):
             self.objects.rows.append(self)
 
     Round.objects = Manager()
-    Round.objects.exclude = lambda **kwargs: [
-        SimpleNamespace(gov_team=team, pullup=Round.GOV) for team in teams if team.pulled_up
-    ]
     Bye.objects = Manager()
     Bye.objects.filter = lambda round_number: SimpleNamespace(
         exists=lambda: any(bye.round_number == round_number for bye in Bye.objects.rows),
@@ -70,6 +67,8 @@ def reference(teams, settings):
         num_opps=lambda team: team.opp,
         hit_before=lambda left, right: right.id in left.opponents,
         hit_pull_up=lambda team: team.hit_pull_up,
+        pull_up_count=lambda team: int(team.pulled_up),
+        forfeited_first_round=lambda team: team.forfeited_first_round,
         tot_wins=lambda team: team.wins,
     ), patch.object(tab_logic.TabSettings, "get", side_effect=settings.get), patch.object(
         tab_logic.TabSettings, "set"
@@ -78,12 +77,6 @@ def reference(teams, settings):
             tab_logic.pair_round()
         except (errors.NotEnoughTeamsError, IndexError, StopIteration):
             return "error"
-        except ValueError as error:
-            if str(error) != "list.remove(x): x not in list":
-                raise
-            # The old planner can try to move an average-score team twice
-            # after it has already been pulled into the higher bracket.
-            return None
     byes = ",".join(str(row.bye_team.id) for row in Bye.objects.rows)
     rounds = ",".join(
         f"{row.gov_team.id}:{row.opp_team.id}:"
@@ -97,14 +90,14 @@ def serialize(settings, teams):
     fields = [
         "prelim", settings["cur_round"], settings["tot_rounds"],
         settings["min_byes"], settings["fair_bye"],
-        settings["r2_random_within_brackets"], len(teams),
+        settings["r2_random_within_brackets"], settings["exclude_r1_forfeit_pullups"], len(teams),
     ]
     for team in teams:
         school = "-" if team.school_id is None else team.school_id
         fields.extend((
             team.id, team.seed, team.gov, team.opp, school, team.wins,
             int(team.hit_pull_up), team.prior_byes, team.average, int(team.pulled_up),
-            team.speaks, team.coin, len(team.opponents), *team.opponents,
+            int(team.forfeited_first_round), team.speaks, team.coin, len(team.opponents), *team.opponents,
         ))
     return " ".join(map(str, fields))
 
@@ -142,6 +135,7 @@ def prelim_cases():
                     seed=rng.randrange(4), school_id=rng.choice((None, 1, 2, 3)),
                     hit_pull_up=bool(rng.randrange(3) == 0),
                     pulled_up=bool(rng.randrange(3) == 0),
+                    forfeited_first_round=round_number > 1 and team_id % 4 == 0,
                     speaks=rng.randrange(5) * 2.5,
                     opponents=set(),
                     byes=SimpleNamespace(count=lambda n=prior_byes: n),
@@ -153,6 +147,6 @@ def prelim_cases():
                         if rng.randrange(14) == 0:
                             team.opponents.add(opponent.id)
                             opponent.opponents.add(team.id)
-            expected = reference(teams, settings)
-            if expected is not None:
-                yield serialize(settings, teams), expected
+            for exclude in (0, 1):
+                settings["exclude_r1_forfeit_pullups"] = exclude
+                yield serialize(settings, teams), reference(teams, settings)
