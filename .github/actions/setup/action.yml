@@ -1,0 +1,17 @@
+name: Set up Python and MySQL
+description: Installs the locked Python packages and starts an empty MySQL 8.0 on 127.0.0.1
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        # The runner image ships MySQL 8.0. Test data is disposable, so skip the disk syncs.
+        printf '[mysqld]\nskip-log-bin\ninnodb_flush_log_at_trx_commit=0\ninnodb_doublewrite=0\n' |
+          sudo tee /etc/mysql/mysql.conf.d/ci.cnf > /dev/null
+        sudo systemctl start mysql
+        MYSQL_PWD=root mysql -uroot -e \
+          "ALTER USER 'root'@'localhost' IDENTIFIED BY '$MYSQL_PASSWORD'; CREATE DATABASE mittab"
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/uv" sync --frozen --all-groups --python 3.10.16

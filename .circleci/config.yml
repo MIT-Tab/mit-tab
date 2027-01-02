@@ -182,14 +182,6 @@ jobs:
   lint:
     docker:
       - image: cimg/python:3.10.16-browsers
-        environment:
-          MYSQL_HOST: 127.0.0.1
-          MYSQL_PASSWORD: secret
-      - image: cimg/mysql:8.0
-        environment:
-          MYSQL_ROOT_PASSWORD: secret
-          MYSQL_DATABASE: mittab
-          MYSQL_ROOT_HOST: 127.0.0.1
     steps:
       - checkout
       - restore_cache:
@@ -229,32 +221,6 @@ jobs:
       - run:
           name: Lint -- JS
           command: npm run lint
-      - install-browser-test-tools
-      - run:
-          name: Verify Rust tabulation and Django parity
-          command: |
-            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- \
-              -y --no-modify-path --profile minimal --default-toolchain 1.100.0 --component rustfmt,clippy
-            export PATH="$HOME/.cargo/bin:$PATH"
-            manifest=rust/Cargo.toml
-            cargo fmt --manifest-path "$manifest" --all --check
-            cargo clippy --locked --workspace --all-targets --manifest-path "$manifest" -- -D warnings
-            cargo test --locked --workspace --all-targets --manifest-path "$manifest"
-            DJANGO_SETTINGS_MODULE=mittab.settings uv run --frozen python -m rust.tabulation.compare_with_django
-            cargo build --locked --manifest-path "$manifest" -p mittab-server
-            ./node_modules/.bin/webpack --config webpack.config.js --mode production
-            MITTAB_FAKE_WEBPACK_LOADER=1 uv run --frozen pytest --cov=mittab --cov-report xml:cov-parity.xml rust/server/test_django_parity.py
-      - run:
-          name: Run the Chrome workflows against the Rust server
-          command: |
-            uv run --frozen python bin/collect-static.py assets staticfiles
-            MITTAB_FAKE_WEBPACK_LOADER=0 uv run --frozen python -m pytest \
-              -p rust.server.browser_tests --junitxml=test-reports/rust-browser.xml mittab/libs/tests/web/
-          no_output_timeout: 20m
-      - store_test_results:
-          path: test-reports
-      - codecov/upload:
-          file: ./cov-parity.xml
   docs:
     docker:
       - image: cimg/python:3.10.16

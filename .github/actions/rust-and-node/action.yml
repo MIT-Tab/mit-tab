@@ -1,0 +1,19 @@
+name: Set up Rust and Node
+description: Installs the Rust toolchain and Node, and restores their caches
+
+# Run this before a parallel block, never inside one. The runner rewrites the event file each time a
+# step starts, and actions written in JavaScript crash if they read it at that moment.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: rust
+        shared-key: server
+        save-if: ${{ env.SAVE_CACHE }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm

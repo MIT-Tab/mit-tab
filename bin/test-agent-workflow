@@ -115,6 +115,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn('actual error', summary)
 
+    def test_github_actions_log_is_read_by_job(self):
+        url = f'https://github.com/{ci.REPO}/actions/runs/1/job/22'
+        result = SimpleNamespace(returncode=0, stdout='\x1b[31mactual error\x1b[0m\n')
+        with patch.object(ci.subprocess, 'run', return_value=result) as run_command:
+            self.assertEqual(ci.actions_log_tail(url), 'actual error')
+        self.assertIn('22', run_command.call_args.args[0])
+        self.assertIsNone(ci.actions_log_tail('https://circleci.com/gh/x/1'))
+
     def test_no_thread_detach_persists_result_without_codex(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(ci, 'STATE', Path(directory)):
             args = SimpleNamespace(pr=1, thread=None, interval=60, timeout=100)

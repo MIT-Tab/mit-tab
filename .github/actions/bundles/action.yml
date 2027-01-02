@@ -1,0 +1,15 @@
+name: Build the web bundles
+description: Installs the locked npm packages and runs webpack. Needs actions/setup-node to run first
+
+inputs:
+  mode:
+    description: production or development
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        npm ci --prefer-offline --no-audit
+        ./node_modules/.bin/webpack --config webpack.config.js --mode ${{ inputs.mode }}

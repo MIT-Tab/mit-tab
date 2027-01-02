@@ -128,6 +128,19 @@ def circleci_log_tail(target_url, lines=60):
     return "\n".join(parts) or None
 
 
+def actions_log_tail(target_url, lines=60):
+    match = re.match(rf"https://github.com/{re.escape(REPO)}/actions/runs/\d+/job/(\d+)",
+                     target_url or "")
+    if not match:
+        return None
+    # By job: the run's own log is unavailable until its other jobs finish.
+    result = subprocess.run(["gh", "run", "view", "-R", REPO, "--job", match.group(1), "--log-failed"],
+                            capture_output=True, text=True, timeout=90)
+    if result.returncode:
+        return f"(failed logs unavailable: {result.stderr.strip()[:500]})"
+    return "\n".join(ANSI.sub("", result.stdout).splitlines()[-lines:]) or None
+
+
 def report(pr, sha, checks, *, include_logs=True):
     failed = [c for c in checks if done(c) and not ok(c)]
     head = f"PR #{pr} @ {sha[:7]}: "
@@ -142,9 +155,9 @@ def report(pr, sha, checks, *, include_logs=True):
         return False, "\n".join(lines)
     for check in failed:
         try:
-            tail = circleci_log_tail(check.get("targetUrl"))
+            tail = circleci_log_tail(check.get("targetUrl")) or actions_log_tail(check.get("detailsUrl"))
         except Exception as exc:  # pylint: disable=broad-except
-            tail = f"(could not fetch CircleCI log: {exc})"
+            tail = f"(could not fetch the CI log: {exc})"
         if tail:
             lines.append(f"\n## {name(check)} (last lines of failing step)\n{tail[-6000:]}")
     return False, "\n".join(lines)
