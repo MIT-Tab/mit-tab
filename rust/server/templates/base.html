@@ -6,7 +6,6 @@
   <meta name="color-scheme" content="light dark">
   <title>{{ title }}</title>
   <link rel="icon" href="/favicon.ico">
-  <script defer src="https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
   {% for file in webpack_files("main") %}
     {% if file.stylesheet %}<link rel="stylesheet" href="{{ file.href }}">{% else %}<script defer src="{{ file.href }}"></script>{% endif %}
   {% endfor %}
