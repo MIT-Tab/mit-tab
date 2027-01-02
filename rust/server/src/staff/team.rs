@@ -183,7 +183,7 @@ async fn field_errors(
         Some(error)
     } else {
         let ids = roster::ids(fields, "debaters")?;
-        if id.is_some() && !(1..=2).contains(&ids.len()) {
+        if !(1..=2).contains(&ids.len()) {
             Some("You must select 1 or 2 debaters!".into())
         } else {
             roster::team_members_conflict(db, id, &ids)

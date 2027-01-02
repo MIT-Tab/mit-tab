@@ -288,17 +288,6 @@ class TeamEntryForm(TeamForm):
         if not allow_initial_scratches:
             self.fields.pop("number_scratches")
 
-    def clean_debaters(self):
-        data = self.cleaned_data["debaters"]
-        for debater in data:
-            if debater.team_set.count() > 0:
-                raise forms.ValidationError(
-                    """A debater cannot already be on a different team!
-                    Consider editing the debaters' existing team,
-                     or removing them from it before creating this one."""
-                )
-        return data
-
     class Meta:
         model = Team
         exclude = ["team_code", "tiebreaker"]
