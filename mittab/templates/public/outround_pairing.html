@@ -8,8 +8,9 @@
     {% render_bundle 'publicDisplay' %}
 {% if show_outrounds_bracket %}
 {% render_bundle 'bracket' %}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/brackets-viewer@latest/dist/brackets-viewer.min.css" />
-<script type="text/javascript" src="https://cdn.jsdelivr.net/npm/brackets-viewer@latest/dist/brackets-viewer.min.js"></script>
+{# media="print" keeps the page from waiting for the font. #}
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&amp;display=swap"
+      media="print" onload="this.media='all'">
 {% endif %}
 {% endblock %}
 
