@@ -1,7 +1,6 @@
 **
 !Dockerfile
 !Dockerfile.static
-!Dockerfile.test
 !pyproject.toml
 !uv.lock
 !package.json

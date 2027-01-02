@@ -3,7 +3,6 @@ from unittest import mock
 
 import pytest
 from django.core.exceptions import ValidationError
-from haikunator import Haikunator as LegacyHaikunator
 
 from mittab.apps.tab.models import (
     BALLOT_CODE_MAX_LENGTH,
@@ -17,10 +16,6 @@ def test_haikunate_preserves_zero_length_token_format():
     code = Haikunator(seed=1).haikunate(token_length=0)
 
     assert re.match(r"^[a-z]+-[a-z]+$", code)
-
-
-def test_legacy_import_path_uses_local_haikunator():
-    assert LegacyHaikunator is Haikunator
 
 
 def test_haikunate_generates_configurable_readable_token():
