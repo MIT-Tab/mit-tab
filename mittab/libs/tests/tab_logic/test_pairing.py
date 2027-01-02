@@ -6,6 +6,7 @@ from mittab.apps.tab.models import (
     CheckIn,
     Debater,
     Judge,
+    NoShow,
     Room,
     RoomCheckIn,
     Round,
@@ -391,6 +392,62 @@ class TestRoundTwoRandomWithinBrackets(TestCase):
         ))
         self.assertEqual(pullup_team, teams[5])
         self.assertNotIn(pullup_pair, round_one_pairs)
+
+    def test_round_one_forfeit_rule_skips_losses_and_no_shows(self):
+        teams = self.make_teams(10)
+        self.make_checkins(5)
+        self.make_round_one(teams[0], teams[3], Round.GOV, 60, 54)
+        self.make_round_one(teams[1], teams[4], Round.GOV_VIA_FORFEIT, 0, 0)
+        self.make_round_one(teams[5], teams[2], Round.OPP_VIA_FORFEIT, 0, 0)
+        self.make_round_one(teams[6], teams[7], Round.ALL_DROP, 0, 0)
+        for team in teams[8:]:
+            NoShow.objects.create(round_number=1, no_show_team=team)
+
+        for enabled in (False, True):
+            for random_r2 in (0, 1):
+                with self.subTest(enabled=enabled, random_r2=random_r2), transaction.atomic():
+                    TabSettings.set("r2_random_within_brackets", random_r2)
+                    if enabled:
+                        TabSettings.set("exclude_r1_forfeit_pullups", 1)
+                    cache_logic.clear_cache()
+                    tab_logic.pair_round()
+                    debates = Round.objects.filter(round_number=2)
+                    self.assertEqual(debates.count(), 5)
+                    debate = debates.exclude(pullup=Round.NONE).get()
+                    pulled = debate.gov_team if debate.pullup == Round.GOV else debate.opp_team
+                    if enabled:
+                        self.assertEqual(pulled, teams[3])
+                    else:
+                        self.assertIn(pulled, teams[4:])
+                    transaction.set_rollback(True)
+
+    def test_round_one_forfeit_rule_cannot_fall_back_to_an_excluded_team(self):
+        teams = self.make_teams(2)
+        self.make_checkins(1)
+        self.make_round_one(teams[0], teams[1], Round.GOV_VIA_FORFEIT, 0, 0)
+        TabSettings.set("exclude_r1_forfeit_pullups", 1)
+        with self.assertRaisesRegex(errors.NotEnoughTeamsError, "Tab Policy"):
+            tab_logic.pair_round()
+        self.assertFalse(Round.objects.filter(round_number=2).exists())
+
+    def test_only_round_one_forfeit_losses_count_regardless_of_speaks(self):
+        teams = self.make_teams(12)
+        TabSettings.set("lenient_late", 1)
+        self.make_round_one(teams[0], teams[1], Round.GOV_VIA_FORFEIT, 0, 50)
+        self.make_round_one(teams[2], teams[3], Round.OPP_VIA_FORFEIT, 50, 0)
+        self.make_round_one(teams[4], teams[5], Round.ALL_DROP, 0, 0)
+        self.make_round_one(teams[6], teams[7], Round.ALL_WIN, 0, 0)
+        self.make_round_one(teams[8], teams[9], Round.GOV, 0, 0)
+        NoShow.objects.create(round_number=1, no_show_team=teams[10])
+        Bye.objects.create(round_number=1, bye_team=teams[11])
+        NoShow.objects.create(round_number=2, no_show_team=teams[0])
+        Round.objects.create(round_number=2, gov_team=teams[3], opp_team=teams[9],
+                             victor=Round.OPP_VIA_FORFEIT)
+
+        entrants = list(Team.with_preloaded_relations_for_tabbing())
+        with self.assertNumQueries(0):
+            excluded = [team for team in entrants if tab_logic.forfeited_first_round(team)]
+        self.assertCountEqual(excluded, [teams[i] for i in (1, 2, 4, 5, 10)])
 
     def test_random_pairing_no_repeats_raises_without_full_matching(self):
         teams = self.make_teams(2)

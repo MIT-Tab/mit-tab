@@ -1902,6 +1902,61 @@ def test_native_pair_assign_publish_and_repair_are_atomic(tmp_path):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_native_round_one_forfeits_cannot_be_pulled_up_on_pair_or_repair(tmp_path):
+    tab = legacy_tab_session("pullup-policy")
+    TabSettings.set("cur_round", 2)
+    TabSettings.set("tot_rounds", 5)
+    TabSettings.set("exclude_r1_forfeit_pullups", 1)
+    school = School.objects.create(name="Pullup School")
+    teams = [Team.objects.create(name=f"Team {i}", school=school, seed=Team.UNSEEDED, checked_in=True)
+             for i in range(10)]
+    for i, team in enumerate(teams):
+        team.debaters.add(*[
+            Debater.objects.create(name=f"Speaker {i}-{j}", novice_status=Debater.VARSITY)
+            for j in (1, 2)
+        ])
+    for i in range(5):
+        CheckIn.objects.create(judge=Judge.objects.create(name=f"Judge {i}", rank=5), round_number=2)
+        RoomCheckIn.objects.create(room=Room.objects.create(name=f"Room {i}", rank=5), round_number=2)
+    # Three winners. Only Team 1 debated and lost in the seven-team lower bracket.
+    ordinary = Round.objects.create(round_number=1, gov_team=teams[0], opp_team=teams[1], victor=Round.GOV)
+    for team in teams[:2]:
+        for rank, speaker in enumerate(team.debaters.all(), 1):
+            RoundStats.objects.create(round=ordinary, debater=speaker, speaks=26, ranks=rank)
+    for i, victor in [(2, Round.GOV_VIA_FORFEIT), (4, Round.OPP_VIA_FORFEIT), (6, Round.ALL_DROP)]:
+        Round.objects.create(round_number=1, gov_team=teams[i], opp_team=teams[i + 1], victor=victor)
+    for team in teams[8:]:
+        NoShow.objects.create(round_number=1, no_show_team=team)
+
+    path = "/pairing/pair_round/"
+    repair = "/pairing/re_pair_round/"
+    with rust_server(overrides={"BACKUP_STORAGE": "", "BACKUP_PREFIX": str(tmp_path)}) as port:
+        csrf = load_cookies(request(port, path, cookie=tab)[1])["csrftoken"].value
+
+        def post(url):
+            return request(port, url, method="POST",
+                           extra_headers={"Cookie": f"sessionid={tab}; csrftoken={csrf}"},
+                           form={"round": 2, "csrfmiddlewaretoken": csrf})
+
+        def pulled_up():
+            debate = Round.objects.filter(round_number=2).exclude(pullup=Round.NONE).get()
+            return debate.gov_team if debate.pullup == Round.GOV else debate.opp_team
+
+        assert post(path)[0] == 200
+        assert pulled_up() == teams[1]
+        assert Round.objects.filter(round_number=2).count() == 5
+        original = round_signature(2)
+        Round.objects.filter(pk=ordinary.pk).update(victor=Round.GOV_VIA_FORFEIT)
+        status, _, body = post(repair)
+        assert status == 409 and b"Tab Policy" in body
+        assert round_signature(2) == original
+        assert TabSettings.get("cur_round", use_cache=False) == 3
+        TabSettings.set("exclude_r1_forfeit_pullups", 0)
+        assert post(repair)[0] == 200
+        assert pulled_up() in (teams[1], teams[3], teams[4], *teams[6:])
+
+
+@pytest.mark.django_db(transaction=True)
 def test_native_pairing_orders_debates_using_the_new_bye(tmp_path):
     from mittab.libs.tab_logic.rankings import rank_teams
 
@@ -3167,6 +3222,8 @@ def test_native_settings_write_only_declared_fields_and_honor_discretionary_scra
         else:
             data[f"setting_{setting['name']}"] = value
     data.pop("setting_judges_public", None)
+    assert "setting_exclude_r1_forfeit_pullups" not in data
+    data["setting_exclude_r1_forfeit_pullups"] = "on"
     data["setting_tot_rounds"] = "7"
     data["setting_written_rfd_deadline"] = "2099-11-10T20:15"
 
@@ -3207,6 +3264,7 @@ def test_native_settings_write_only_declared_fields_and_honor_discretionary_scra
         assert post(path, {**data, "setting_cur_round": "10", "visited_categories": visited})[1]["Location"] == path
         assert TabSettings.get("settings_tabs_seen", use_cache=False) == ",".join(sorted(all_categories))
         assert TabSettings.get("tot_rounds", use_cache=False) == 7
+        assert TabSettings.get("exclude_r1_forfeit_pullups", use_cache=False) == 1
         assert TabSettings.get("cur_round", use_cache=False) == 1
         assert TabSettings.get("judges_public", use_cache=False) == 1
         assert TabSettings.get("written_rfd_deadline", use_cache=False) == "2099-11-10 20:15"

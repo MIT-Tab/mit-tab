@@ -69,6 +69,41 @@ def assign_minimum_byes(teams, current_round):
     return teams.exclude(pk__in=[team.pk for team in selected])
 
 
+def forfeited_first_round(team):
+    return (
+        any(row.round_number == 1 for row in team.no_shows.all())
+        or any(
+            row.round_number == 1
+            and row.victor in (Round.OPP_VIA_FORFEIT, Round.ALL_DROP)
+            for row in team.gov_team.all()
+        )
+        or any(
+            row.round_number == 1
+            and row.victor in (Round.GOV_VIA_FORFEIT, Round.ALL_DROP)
+            for row in team.opp_team.all()
+        )
+    )
+
+
+def choose_pullup(bracket, exclude_r1_forfeit_pullups):
+    if not bracket:
+        raise errors.NotEnoughTeamsError()
+    eligible = [
+        team for team in bracket
+        if not exclude_r1_forfeit_pullups or not forfeited_first_round(team)
+    ]
+    if not eligible:
+        raise errors.NotEnoughTeamsError(
+            "Every team in the lower bracket forfeited round 1. Check attendance "
+            "and results or turn off “Exclude round 1 forfeits from pull-ups” "
+            "in Tab Policy."
+        )
+    # Fall back to a repeat only within the eligible teams.
+    return next(
+        (team for team in reversed(eligible) if not pull_up_count(team)), eligible[-1]
+    )
+
+
 def pair_round():
     """
     Pair the next round of debate.
@@ -161,6 +196,7 @@ def pair_round():
         #     teams, give someone a bye
         #  3) Otherwise, find a pull up from the next bracket
 
+        exclude_forfeits = TabSettings.get("exclude_r1_forfeit_pullups", 0) == 1
         for bracket in reversed(list(range(current_round))):
             if len(list_of_teams[bracket]) % 2 != 0:
                 # If there are no teams all down, give the bye to a one down team.
@@ -196,27 +232,9 @@ def pair_round():
                             lower for lower in range(bracket - 1, -1, -1)
                             if list_of_teams[lower]
                         )
-                    pull_up = None
-                    pullup_rounds = Round.objects.exclude(pullup=Round.NONE)
-                    teams_been_pulled_up = [
-                        r.gov_team for r in pullup_rounds if r.pullup == Round.GOV
-                    ]
-                    teams_been_pulled_up.extend(
-                        [r.opp_team for r in pullup_rounds if r.pullup == Round.OPP]
+                    pull_up = choose_pullup(
+                        list_of_teams[donor_bracket], exclude_forfeits
                     )
-
-                    # try to pull-up the lowest-ranked team that hasn't been
-                    # pulled-up. Fall-back to the lowest-ranked team if all have
-                    # been pulled-up
-                    not_pulled_up_teams = [
-                        t
-                        for t in list_of_teams[donor_bracket]
-                        if t not in teams_been_pulled_up
-                    ]
-                    if not_pulled_up_teams:
-                        pull_up = not_pulled_up_teams[-1]
-                    else:
-                        pull_up = list_of_teams[donor_bracket][-1]
 
                     all_pull_ups.append(pull_up)
                     list_of_teams[bracket].append(pull_up)
@@ -227,9 +245,9 @@ def pair_round():
                     # round bye in the correct spot
                     removed_teams = []
                     for team in all_checked_in_teams:
-                        # They have all wins and they haven't forfeited so
-                        # they need to get paired in
-                        if team in middle_of_bracket and tot_wins(team) == bracket:
+                        # A middle team may already have moved to a higher bracket.
+                        if (team in middle_of_bracket and tot_wins(team) == bracket
+                                and team in list_of_teams[bracket]):
                             removed_teams += [team]
                             list_of_teams[bracket].remove(team)
                     list_of_teams[bracket] = rank_teams_except_record(

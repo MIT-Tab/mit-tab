@@ -25,6 +25,7 @@ pub fn run(fields: &mut SplitWhitespace<'_>) -> String {
     let minimum_byes = read(fields);
     let fair_bye = read(fields);
     let random_second_round = read::<u8>(fields) != 0;
+    let exclude_r1_forfeit_pullups = read::<u8>(fields) != 0;
     let weights = PairingWeights {
         power_pairing_multiple: -1,
         high_opp_penalty: 0,
@@ -40,6 +41,7 @@ pub fn run(fields: &mut SplitWhitespace<'_>) -> String {
         minimum_byes,
         fair_bye,
         random_second_round,
+        exclude_r1_forfeit_pullups,
         weights,
     };
     let count = read::<usize>(fields);
@@ -51,6 +53,7 @@ pub fn run(fields: &mut SplitWhitespace<'_>) -> String {
         let previous_byes = read(fields);
         let average = read(fields);
         let pulled_up = read::<u8>(fields) != 0;
+        let forfeited_first_round = read::<u8>(fields) != 0;
         let score = Score::new(&[
             (Stat::Wins, f64::from(pairing_team.wins)),
             (Stat::Speaks, read(fields)),
@@ -65,6 +68,7 @@ pub fn run(fields: &mut SplitWhitespace<'_>) -> String {
             previous_byes,
             average,
             pulled_up,
+            forfeited_first_round,
             score,
             opponents,
         ));
@@ -79,6 +83,7 @@ pub fn run(fields: &mut SplitWhitespace<'_>) -> String {
                 previous_byes,
                 average_score_rounds,
                 has_been_pulled_up,
+                forfeited_first_round,
                 ranking,
                 ref opponents,
             )| Entrant {
@@ -89,6 +94,7 @@ pub fn run(fields: &mut SplitWhitespace<'_>) -> String {
                 previous_byes,
                 average_score_rounds,
                 has_been_pulled_up,
+                forfeited_first_round,
                 opponents,
             },
         )

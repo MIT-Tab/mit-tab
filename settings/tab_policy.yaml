@@ -61,6 +61,12 @@ settings:
     description: "Pair round 2 randomly within win brackets while preventing teams from debating a team they have already debated. Later preliminary rounds continue to use speaks-based high-low pairing."
     value: false
     type: boolean
+  - exclude_r1_forfeit_pullups:
+    name: exclude_r1_forfeit_pullups
+    label: "Exclude round 1 forfeits from pull-ups"
+    description: "In later prelims, skip teams that lost round 1 by forfeit or no-show, including both teams in an all-drop. If no eligible team remains in the lower bracket, pairing stops."
+    value: false
+    type: boolean
   - min_byes:
     name: min_byes
     label: "Min byes"
