@@ -394,6 +394,24 @@ async fn pairing_stats(app: &App, number: i32, out: bool) -> Result<Value, sqlx:
         Pairings::Inround(number)
     };
     let scope = board_snapshot::capture(&mut db, pairings).await?;
+    let mut names = BTreeMap::<i32, Vec<String>>::new();
+    for (team, name) in sqlx::query_as(
+        "SELECT m.team_id, d.name FROM tab_team_debaters m JOIN tab_debater d ON d.id = m.debater_id
+         ORDER BY d.name, d.id",
+    )
+    .fetch_all(&mut *db)
+    .await?
+    {
+        names.entry(team).or_default().push(name);
+    }
+    let seeds: BTreeMap<i32, (i32, i32)> = sqlx::query_as::<_, (i32, i32, i32)>(
+        "SELECT team_id, seed, effective_seed FROM tab_breakingteam",
+    )
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .map(|(team, seed, effective)| (team, (seed, effective)))
+    .collect();
     let mut payload = Map::new();
     for debate in scope
         .into_values()
@@ -419,22 +437,10 @@ async fn pairing_stats(app: &App, number: i32, out: bool) -> Result<Value, sqlx:
                 3 => "Full",
                 _ => "Unseeded",
             };
-            let names: Vec<String> = sqlx::query_scalar(
-                "SELECT d.name FROM tab_team_debaters m JOIN tab_debater d ON d.id = m.debater_id
-                 WHERE m.team_id = ? ORDER BY d.name, d.id",
-            )
-            .bind(team.id)
-            .fetch_all(&mut *db)
-            .await?;
+            let debaters = names.remove(&team.id).unwrap_or_default().join(", ");
             let mut line = json!({"seed": seed, "wins": score.get(Stat::Wins) as i32, "total_speaks": score.get(Stat::Speaks),
-                "govs": govs, "opps": opps, "debaters": names.join(", ")});
-            if let Some((seed, effective)) = sqlx::query_as::<_, (i32, i32)>(
-                "SELECT seed, effective_seed FROM tab_breakingteam WHERE team_id = ?",
-            )
-            .bind(team.id)
-            .fetch_optional(&mut *db)
-            .await?
-            {
+                "govs": govs, "opps": opps, "debaters": debaters});
+            if let Some((seed, effective)) = seeds.get(&team.id) {
                 line["outround_seed"] = json!(seed);
                 line["effective_outround_seed"] = json!(effective);
             }
