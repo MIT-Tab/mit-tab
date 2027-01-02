@@ -210,7 +210,8 @@ def html_assets(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(webpack_utils, "load_config", lambda _: webpack)
     webpack_utils.get_loader.cache_clear()
-    yield {"MITTAB_WEBPACK_STATS": str(manifest)}
+    # Django links to /static/. Without the files on disk, Rust does the same.
+    yield {"MITTAB_WEBPACK_STATS": str(manifest), "MITTAB_STATIC_ROOT": str(tmp_path / "none")}
     webpack_utils.get_loader.cache_clear()
 
 
@@ -555,6 +556,60 @@ def test_rust_serves_the_django_static_bytes(tmp_path):
         assert status == reference.status_code == 200
         assert headers["Content-Type"] == reference["Content-Type"]
         assert body == reference.content
+
+
+@pytest.mark.django_db(transaction=True)
+def test_browsers_keep_our_bundles_until_their_content_changes(tmp_path):
+    folder = tmp_path / "staticfiles" / "webpack_bundles"
+    folder.mkdir(parents=True)
+    files = {
+        "main.css": ("body { color: red }", "text/css; charset=utf-8"),
+        "main-1.js": ("first()", "text/javascript; charset=utf-8"),
+        "publicHome.css": ("", "text/css; charset=utf-8"),
+    }
+    for name, (text, _) in files.items():
+        (folder / name).write_text(text)
+    manifest = tmp_path / "webpack-stats.json"
+    manifest.write_text(json.dumps({"chunks": {
+        "main": ["main.css", "main-1.js"], "publicHome": ["publicHome.css", "missing-1.js"],
+    }}))
+    overrides = {
+        "MITTAB_ENV": "production", "MITTAB_STATIC_ROOT": str(folder.parent),
+        "MITTAB_WEBPACK_STATS": str(manifest),
+    }
+
+    def links(port):
+        page = request(port, "/public/")[2].decode()
+        found = re.findall(r'"([^"]*/((?:main|publicHome|missing)\b[^"/]*\.(?:css|js)))"', page)
+        return {name: link for link, name in found}
+
+    with rust_server(overrides=overrides) as port:
+        first = links(port)
+        # A file that is not there keeps its old link.
+        assert first.pop("missing-1.js") == "/static/webpack_bundles/missing-1.js"
+        assert first.keys() == files.keys()
+        for name, (text, kind) in files.items():
+            assert re.fullmatch(f"/bundles/[0-9a-f]{{16}}/{re.escape(name)}", first[name])
+            status, headers, body = request(port, first[name])
+            assert (status, body.decode(), headers["Content-Type"]) == (200, text, kind)
+            assert headers["Cache-Control"] == "public, max-age=31536000, immutable"
+        # A page from another version still gets styles, but nothing may keep them for its link.
+        other = "/bundles/0123456789abcdef"
+        status, headers, body = request(port, f"{other}/main.css")
+        assert (status, body, headers["Cache-Control"]) == (200, b"body { color: red }", "no-store")
+        for name in ("main-2.js", "..%2F..%2Fwebpack-stats.json"):
+            status, headers, _ = request(port, f"{other}/{name}")
+            assert (status, headers["Cache-Control"]) == (404, "no-store")
+        # The content behind a link never changes, not even when the file does.
+        (folder / "main.css").write_text("body { color: tan }")
+        assert request(port, first["main.css"])[2] == b"body { color: red }"
+
+    with rust_server(overrides=overrides) as port:
+        second = links(port)
+        assert {name for name in first if first[name] != second[name]} == {"main.css"}
+        assert request(port, second["main.css"])[2] == b"body { color: tan }"
+    with rust_server(overrides={**overrides, "MITTAB_ENV": "development"}) as port:
+        assert links(port)["main.css"] == "/static/webpack_bundles/main.css"
 
 
 @pytest.mark.django_db(transaction=True)

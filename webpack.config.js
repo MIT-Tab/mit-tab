@@ -35,7 +35,7 @@ module.exports = {
       },
       {
         test: /\.(png|jpe?g|gif)$/i,
-        type: "asset/resource",
+        type: "asset", // Small images go into the stylesheet and need no request.
       },
       {
         test: /\.scss$/,
